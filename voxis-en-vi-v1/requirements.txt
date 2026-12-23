@@ -1,0 +1,13 @@
+# Dependencies cho src/s2s-en-vi/ (chạy trên Kaggle 2xT4)
+# Lưu ý trên Kaggle cài moshi riêng: pip install --no-deps "moshi<0.3" einops
+torch>=2.1
+torchaudio>=2.1
+moshi<0.3
+einops
+sentencepiece
+sacrebleu>=2.4
+tqdm
+huggingface_hub>=0.20
+# Dùng cho tmimi.py:
+datasets
+scipy>=1.11

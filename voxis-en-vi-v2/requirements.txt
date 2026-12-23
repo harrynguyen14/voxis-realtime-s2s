@@ -1,0 +1,17 @@
+# Dependencies cho s2s-en-vi-v3 trên Kaggle 2x T4
+torch>=2.4
+torchaudio>=2.4
+transformers>=4.51.0
+accelerate>=1.0.0
+peft>=0.14.0
+bitsandbytes>=0.45.0
+datasets>=3.0.0
+sacrebleu>=2.4.0
+huggingface_hub>=0.25.0
+onnx>=1.16.0
+onnxruntime>=1.19.0
+moshi<0.3
+einops
+sentencepiece
+tqdm
+numpy

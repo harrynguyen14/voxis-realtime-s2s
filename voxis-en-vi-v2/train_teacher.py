@@ -1,0 +1,111 @@
+"""Stage 1 (Projector Alignment) & Stage 2 (QLoRA SFT + Talker) trên Kaggle 2x T4."""
+import argparse
+import os
+import torch
+from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
+from torch.utils.data import DataLoader
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from tqdm import tqdm
+
+from dataset import S2SV3Dataset, make_collate_fn
+from model_v3 import AsymmetricS2S
+
+
+def save_ckpt(model: AsymmetricS2S, out_dir: str, step: int):
+    step_dir = os.path.join(out_dir, f"step_{step}")
+    os.makedirs(step_dir, exist_ok=True)
+    torch.save(model.projector.state_dict(), os.path.join(step_dir, "projector.pt"))
+    if model.talker is not None:
+        torch.save(model.talker.state_dict(), os.path.join(step_dir, "talker.pt"))
+    if isinstance(model.llm, PeftModel):
+        model.llm.save_pretrained(os.path.join(step_dir, "lora_adapter"))
+    print(f"[Saved checkpoint] {step_dir}", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--teacher-id", default="unsloth/gemma-3-4b-it-bnb-4bit")
+    ap.add_argument("--manifest", required=True)
+    ap.add_argument("--root", default=".")
+    ap.add_argument("--out-dir", default="/kaggle/working/teacher_v3")
+    ap.add_argument("--stage", type=int, choices=[1, 2], default=1)
+    ap.add_argument("--init-dir", default="", help="Load projector/lora từ Stage 1 để chạy Stage 2")
+    ap.add_argument("--epochs", type=int, default=2)
+    ap.add_argument("--batch-size", type=int, default=2)
+    ap.add_argument("--grad-accum", type=int, default=8)
+    ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--max-samples", type=int, default=0)
+    ap.add_argument("--save-every", type=int, default=500)
+    args = ap.parse_args()
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    tok = AutoTokenizer.from_pretrained(args.teacher_id)
+    llm = AutoModelForCausalLM.from_pretrained(
+        args.teacher_id, device_map="auto", use_kernels=False
+    )
+
+    if args.stage == 1:
+        for p in llm.parameters():
+            p.requires_grad = False
+        use_talker = False
+    else:
+        llm = prepare_model_for_kbit_training(llm, use_gradient_checkpointing=True)
+        lora_cfg = LoraConfig(
+            r=16, lora_alpha=32, lora_dropout=0.05, bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        )
+        if args.init_dir and os.path.exists(os.path.join(args.init_dir, "lora_adapter")):
+            llm = PeftModel.from_pretrained(llm, os.path.join(args.init_dir, "lora_adapter"), is_trainable=True)
+        else:
+            llm = get_peft_model(llm, lora_cfg)
+        use_talker = True
+
+    model = AsymmetricS2S(llm, d_enc=512, use_talker=use_talker)
+    dev = llm.get_input_embeddings().weight.device
+    model.projector.to(dev)
+    if model.talker is not None:
+        model.talker.to(dev)
+
+    if args.init_dir and os.path.exists(os.path.join(args.init_dir, "projector.pt")):
+        model.projector.load_state_dict(torch.load(os.path.join(args.init_dir, "projector.pt"), map_location=dev, weights_only=True))
+    if model.talker is not None and args.init_dir and os.path.exists(os.path.join(args.init_dir, "talker.pt")):
+        model.talker.load_state_dict(torch.load(os.path.join(args.init_dir, "talker.pt"), map_location=dev, weights_only=True))
+
+    ds = S2SV3Dataset(args.manifest, args.root, max_samples=args.max_samples)
+    dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, collate_fn=make_collate_fn(tok))
+
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
+    scaler = torch.amp.GradScaler("cuda")
+
+    global_step = 0
+    opt.zero_grad()
+    for ep in range(args.epochs):
+        pbar = tqdm(dl, desc=f"Stage {args.stage} Epoch {ep+1}")
+        for step, batch in enumerate(pbar, 1):
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                out = model(
+                    batch["audio_feats"], batch["audio_mask"],
+                    batch["prompt_ids"], batch["target_ids"], batch["target_labels"],
+                    mimi_codes=batch["mimi_codes"],
+                )
+                loss = out["loss"] / args.grad_accum
+            scaler.scale(loss).backward()
+
+            if step % args.grad_accum == 0 or step == len(dl):
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                scaler.step(opt)
+                scaler.update()
+                opt.zero_grad()
+                global_step += 1
+                pbar.set_postfix(loss=f"{loss.item() * args.grad_accum:.4f}")
+                if global_step % args.save_every == 0:
+                    save_ckpt(model, args.out_dir, global_step)
+
+    save_ckpt(model, args.out_dir, global_step)
+
+
+if __name__ == "__main__":
+    main()

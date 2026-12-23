@@ -1,0 +1,48 @@
+# Secrets & Environment
+.env
+.cross-review/
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+
+# Heavy Model Weights & Checkpoints
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+*.onnx
+*.onnx.data
+*.tflite
+*.litertlm
+*.gguf
+lora_adapter/
+models_export/
+
+# Heavy Audio / Video / Data Caches
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.mp4
+*.npy
+*.npz
+data/fleurs/audio/
+feat_cache/
+
+# Training Outputs & Archives
+out/
+runs*/
+teacher_*/
+student_*/
+edge_bundle*/
+wandb/
+*.zip
+*.rar
+*.tar.gz
+*.7z
