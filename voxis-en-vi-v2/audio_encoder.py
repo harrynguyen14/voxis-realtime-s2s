@@ -117,8 +117,8 @@ class FastConformerEncoder:
         enc_out = np.transpose(outs[0], (0, 2, 1))
         return enc_out, (outs[2], outs[3], outs[4])
 
-    def encode_utterance(self, wav_path: str, chunk_frames: int = 16) -> torch.Tensor:
-        wav = load_wav_16k(wav_path)
+    def encode_wav_tensor(self, wav: torch.Tensor, chunk_frames: int = 16) -> torch.Tensor:
+        """Trích continuous hidden states [T_12.5Hz, 512] trực tiếp từ tensor 16kHz [1, N]."""
         mel = compute_log_mel(wav)
         t_total = mel.shape[1]
         pad = (chunk_frames - (t_total % chunk_frames)) % chunk_frames
@@ -133,6 +133,9 @@ class FastConformerEncoder:
             chunks.append(enc_out[0])
         feats = np.concatenate(chunks, axis=0) if chunks else np.zeros((0, 512), dtype=np.float32)
         return torch.from_numpy(feats).to(torch.float16)
+
+    def encode_utterance(self, wav_path: str, chunk_frames: int = 16) -> torch.Tensor:
+        return self.encode_wav_tensor(load_wav_16k(wav_path), chunk_frames=chunk_frames)
 
 
 def _init_worker(onnx_path: str):

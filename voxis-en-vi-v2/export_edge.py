@@ -13,7 +13,7 @@ import torch.nn as nn
 from onnxruntime.quantization import CalibrationDataReader, QuantFormat, QuantType, quantize_static
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from model_v3 import AudioProjector
+from model import AudioProjector
 
 
 def prune_vocab_and_save(llm, tok, texts: list[str], out_dir: str, max_vocab: int = 32768):

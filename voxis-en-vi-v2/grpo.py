@@ -9,7 +9,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from tqdm import tqdm
 
 from dataset import S2SV3Dataset, make_collate_fn
-from model_v3 import AsymmetricS2S
+from model import AsymmetricS2S
 
 
 def compute_reward(pred: str, ref: str, reached_eos: bool) -> float:
