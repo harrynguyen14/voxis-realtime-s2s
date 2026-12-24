@@ -1,9 +1,11 @@
 """Chuẩn bị dữ liệu lớn từ `huybik/hibiki-zero-vi-full-sft` (`en-vi-grounded-v2`) cho Stage 2 & Distill.
 
-Giải mã nhánh Mimi tiếng Anh (rows 17:25) -> 16 kHz -> FastConformer continuous [T, 512],
-và giữ nguyên nhánh Mimi tiếng Việt (rows 1:9) làm target cho StreamingTalker.
+Tối ưu tốc độ:
+- Batch Mimi decode + Resample 24k->16k trên GPU (nhanh hơn ~10x so với từng câu).
+- Chạy FastConformerEncoder đa tiến trình (--workers 4) trên CPU.
 """
 import argparse
+import concurrent.futures
 import json
 import os
 import torch
@@ -12,9 +14,10 @@ from huggingface_hub import HfApi, hf_hub_download
 from moshi.models import loaders
 from tqdm import tqdm
 
-from audio_encoder import FastConformerEncoder
+from audio_encoder import FastConformerEncoder, REPO_ID
 
 DATASET_REPO = "huybik/hibiki-zero-vi-full-sft"
+_WORKER_ENC = None
 
 
 def get_hf_token():
@@ -28,14 +31,28 @@ def get_hf_token():
     return tok or None
 
 
+def _init_worker(onnx_path: str):
+    global _WORKER_ENC
+    torch.set_num_threads(1)
+    _WORKER_ENC = FastConformerEncoder(onnx_path=onnx_path, num_threads=1)
+
+
+def _encode_and_save(args):
+    wav_16k, feat_file = args
+    feats = _WORKER_ENC.encode_wav_tensor(wav_16k)
+    torch.save(feats, feat_file)
+
+
 @torch.no_grad()
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", default="train", choices=["train", "validation"])
     ap.add_argument("--shard-start", type=int, default=0)
-    ap.add_argument("--num-shards", type=int, default=20, help="Số shard tải về xử lý (20 shards ~ 80-100h)")
+    ap.add_argument("--num-shards", type=int, default=3, help="Mỗi shard ~4.5h audio (~1500 câu)")
     ap.add_argument("--out-dir", default="/tmp/grounded_cache")
-    ap.add_argument("--max-samples", type=int, default=0, help="Giới hạn tổng số mẫu (0 = không giới hạn)")
+    ap.add_argument("--max-samples", type=int, default=0)
+    ap.add_argument("--mimi-batch", type=int, default=16)
+    ap.add_argument("--workers", type=int, default=4)
     args = ap.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -53,50 +70,64 @@ def main():
     mimi_path = hf_hub_download(
         DATASET_REPO, "release/twoway_grpo1400/mimi-pytorch-e351c8d8@125.safetensors", token=token
     )
+    onnx_path = hf_hub_download(repo_id=REPO_ID, filename="encoder.int8.onnx")
+
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     mimi = loaders.get_mimi(mimi_path, device=dev)
     mimi.set_num_codebooks(8)
     mimi.eval()
-
-    enc = FastConformerEncoder(num_threads=4)
-    resampler = torchaudio.transforms.Resample(24000, 16000).to("cpu")
+    resampler = torchaudio.transforms.Resample(24000, 16000).to(dev)
 
     manifest_path = os.path.join(args.out_dir, f"en_vi_grounded_{args.split}.jsonl")
     total = 0
-    with open(manifest_path, "w", encoding="utf-8") as fw:
+
+    with concurrent.futures.ProcessPoolExecutor(
+        max_workers=args.workers, initializer=_init_worker, initargs=(onnx_path,)
+    ) as ex, open(manifest_path, "w", encoding="utf-8") as fw:
         for s_idx, rel_path in enumerate(selected):
             local_shard = hf_hub_download(DATASET_REPO, rel_path, repo_type="dataset", token=token)
             shard = torch.load(local_shard, map_location="cpu", weights_only=True)
-            for item in tqdm(shard["samples"], desc=f"Shard {s_idx+1}/{len(selected)}"):
-                if args.max_samples > 0 and total >= args.max_samples:
-                    break
-                en_frames = item["en_frames"]
-                vi_frames = item["vi_frames"]
-                if en_frames <= 0 or vi_frames <= 0 or not item.get("text_vi", "").strip():
-                    continue
+            valid = [
+                x for x in shard["samples"]
+                if x["en_frames"] > 0 and x["vi_frames"] > 0 and x.get("text_vi", "").strip()
+            ]
+            if args.max_samples > 0:
+                valid = valid[: max(0, args.max_samples - total)]
 
-                feat_file = os.path.join(args.out_dir, f"{total:07d}_feat.pt")
-                mimi_file = os.path.join(args.out_dir, f"{total:07d}_mimi.pt")
+            for i in tqdm(range(0, len(valid), args.mimi_batch), desc=f"Shard {s_idx+1}/{len(selected)}"):
+                batch = valid[i : i + args.mimi_batch]
+                max_en = max(x["en_frames"] for x in batch)
+                en_pad = torch.zeros(len(batch), 8, max_en, dtype=torch.long, device=dev)
+                for j, x in enumerate(batch):
+                    ef = x["en_frames"]
+                    en_pad[j, :, :ef] = x["codes"][17:25, :ef].to(dev)
 
-                if not os.path.exists(feat_file):
-                    en_codes = item["codes"][17:25, :en_frames].unsqueeze(0).to(dev)
-                    wav_24k = mimi.decode(en_codes).squeeze(0).cpu()  # [1, N]
-                    wav_16k = resampler(wav_24k)
-                    feats = enc.encode_wav_tensor(wav_16k)
-                    torch.save(feats, feat_file)
+                wavs_24k = mimi.decode(en_pad)  # [B, 1, N_24k]
+                wavs_16k = resampler(wavs_24k).cpu()
 
-                if not os.path.exists(mimi_file):
-                    vi_codes = item["codes"][1:9, :vi_frames].to(torch.int16)
-                    torch.save(vi_codes, mimi_file)
+                encode_jobs = []
+                for j, x in enumerate(batch):
+                    feat_file = os.path.join(args.out_dir, f"{total:07d}_feat.pt")
+                    mimi_file = os.path.join(args.out_dir, f"{total:07d}_mimi.pt")
+                    n_16k = int(round(x["en_frames"] * 16000 / 12.5))
+                    if not os.path.exists(feat_file):
+                        encode_jobs.append((wavs_16k[j, :, :n_16k].clone(), feat_file))
+                    if not os.path.exists(mimi_file):
+                        vi_codes = x["codes"][1:9, : x["vi_frames"]].to(torch.int16)
+                        torch.save(vi_codes, mimi_file)
 
-                fw.write(json.dumps({
-                    "id": str(item["id"]),
-                    "feat_path": feat_file,
-                    "mimi_path": mimi_file,
-                    "src_text": item.get("text_en", ""),
-                    "vi_text": item["text_vi"].strip(),
-                }, ensure_ascii=False) + "\n")
-                total += 1
+                    fw.write(json.dumps({
+                        "id": str(x["id"]),
+                        "feat_path": feat_file,
+                        "mimi_path": mimi_file,
+                        "src_text": x.get("text_en", ""),
+                        "vi_text": x["text_vi"].strip(),
+                    }, ensure_ascii=False) + "\n")
+                    total += 1
+
+                if encode_jobs:
+                    list(ex.map(_encode_and_save, encode_jobs))
+
             if args.max_samples > 0 and total >= args.max_samples:
                 break
 
