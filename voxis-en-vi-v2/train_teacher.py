@@ -11,7 +11,7 @@ from dataset import S2SV3Dataset, make_collate_fn
 from model_v3 import AsymmetricS2S
 
 
-def save_ckpt(model: AsymmetricS2S, out_dir: str, step: int):
+def save_ckpt(model: AsymmetricS2S, opt, scaler, out_dir: str, step: int, epoch: int):
     step_dir = os.path.join(out_dir, f"step_{step}")
     os.makedirs(step_dir, exist_ok=True)
     torch.save(model.projector.state_dict(), os.path.join(step_dir, "projector.pt"))
@@ -19,6 +19,10 @@ def save_ckpt(model: AsymmetricS2S, out_dir: str, step: int):
         torch.save(model.talker.state_dict(), os.path.join(step_dir, "talker.pt"))
     if isinstance(model.llm, PeftModel):
         model.llm.save_pretrained(os.path.join(step_dir, "lora_adapter"))
+    torch.save(
+        {"step": step, "epoch": epoch, "opt": opt.state_dict(), "scaler": scaler.state_dict()},
+        os.path.join(step_dir, "trainer_state.pt"),
+    )
     print(f"[Saved checkpoint] {step_dir}", flush=True)
 
 
@@ -29,7 +33,8 @@ def main():
     ap.add_argument("--root", default=".")
     ap.add_argument("--out-dir", default="/kaggle/working/teacher_v3")
     ap.add_argument("--stage", type=int, choices=[1, 2], default=1)
-    ap.add_argument("--init-dir", default="", help="Load projector/lora từ Stage 1 để chạy Stage 2")
+    ap.add_argument("--init-dir", default="", help="Load projector/lora từ Stage 1 hoặc checkpoint cũ để resume")
+    ap.add_argument("--resume", action="store_true", help="Khôi phục cả optimizer/scaler/step/epoch từ --init-dir")
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--batch-size", type=int, default=2)
     ap.add_argument("--grad-accum", type=int, default=8)
@@ -79,9 +84,19 @@ def main():
     opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
     scaler = torch.amp.GradScaler("cuda")
 
-    global_step = 0
+    global_step, start_epoch = 0, 0
+    if args.resume and args.init_dir:
+        state_path = os.path.join(args.init_dir, "trainer_state.pt")
+        if os.path.exists(state_path):
+            st = torch.load(state_path, map_location="cpu", weights_only=True)
+            opt.load_state_dict(st["opt"])
+            scaler.load_state_dict(st["scaler"])
+            global_step = st.get("step", 0)
+            start_epoch = st.get("epoch", 0)
+            print(f"[Resumed] from {args.init_dir} (epoch={start_epoch}, global_step={global_step})", flush=True)
+
     opt.zero_grad()
-    for ep in range(args.epochs):
+    for ep in range(start_epoch, args.epochs):
         pbar = tqdm(dl, desc=f"Stage {args.stage} Epoch {ep+1}")
         for step, batch in enumerate(pbar, 1):
             with torch.amp.autocast("cuda", dtype=torch.float16):
@@ -102,9 +117,9 @@ def main():
                 global_step += 1
                 pbar.set_postfix(loss=f"{loss.item() * args.grad_accum:.4f}")
                 if global_step % args.save_every == 0:
-                    save_ckpt(model, args.out_dir, global_step)
+                    save_ckpt(model, opt, scaler, args.out_dir, global_step, ep)
 
-    save_ckpt(model, args.out_dir, global_step)
+    save_ckpt(model, opt, scaler, args.out_dir, global_step, args.epochs)
 
 
 if __name__ == "__main__":
