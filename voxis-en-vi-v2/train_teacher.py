@@ -2,6 +2,7 @@
 import argparse
 import os
 import torch
+from huggingface_hub import HfApi
 from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
 from torch.utils.data import DataLoader
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -11,7 +12,36 @@ from dataset import S2SV3Dataset, make_collate_fn
 from model_v3 import AsymmetricS2S
 
 
-def save_ckpt(model: AsymmetricS2S, opt, scaler, out_dir: str, step: int, epoch: int):
+def get_hf_token():
+    tok = os.environ.get("HF_TOKEN", "")
+    if not tok:
+        try:
+            from kaggle_secrets import UserSecretsClient
+            tok = UserSecretsClient().get_secret("HF_TOKEN")
+        except Exception:
+            tok = ""
+    return tok
+
+
+def upload_ckpt_hf(step_dir: str, hf_repo: str, stage: int):
+    if not hf_repo:
+        return
+    token = get_hf_token()
+    if not token:
+        print("[HF Upload skipped] HF_TOKEN not found in env or Kaggle Secrets.", flush=True)
+        return
+    api = HfApi(token=token)
+    api.create_repo(repo_id=hf_repo, repo_type="model", private=True, exist_ok=True)
+    api.upload_folder(
+        folder_path=step_dir,
+        path_in_repo=f"teacher_s{stage}/{os.path.basename(step_dir)}",
+        repo_id=hf_repo,
+        repo_type="model",
+    )
+    print(f"[HF Uploaded] {step_dir} -> {hf_repo}", flush=True)
+
+
+def save_ckpt(model: AsymmetricS2S, opt, scaler, out_dir: str, step: int, epoch: int, hf_repo: str = "", stage: int = 1):
     step_dir = os.path.join(out_dir, f"step_{step}")
     os.makedirs(step_dir, exist_ok=True)
     torch.save(model.projector.state_dict(), os.path.join(step_dir, "projector.pt"))
@@ -24,6 +54,7 @@ def save_ckpt(model: AsymmetricS2S, opt, scaler, out_dir: str, step: int, epoch:
         os.path.join(step_dir, "trainer_state.pt"),
     )
     print(f"[Saved checkpoint] {step_dir}", flush=True)
+    upload_ckpt_hf(step_dir, hf_repo, stage)
 
 
 def main():
@@ -41,6 +72,7 @@ def main():
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--max-samples", type=int, default=0)
     ap.add_argument("--save-every", type=int, default=500)
+    ap.add_argument("--hf-repo", default="", help="Tự động đẩy mỗi checkpoint lên HF (vd: harryrobert/voxis-v1)")
     args = ap.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -117,9 +149,9 @@ def main():
                 global_step += 1
                 pbar.set_postfix(loss=f"{loss.item() * args.grad_accum:.4f}")
                 if global_step % args.save_every == 0:
-                    save_ckpt(model, opt, scaler, args.out_dir, global_step, ep)
+                    save_ckpt(model, opt, scaler, args.out_dir, global_step, ep, args.hf_repo, args.stage)
 
-    save_ckpt(model, opt, scaler, args.out_dir, global_step, args.epochs)
+    save_ckpt(model, opt, scaler, args.out_dir, global_step, args.epochs, args.hf_repo, args.stage)
 
 
 if __name__ == "__main__":

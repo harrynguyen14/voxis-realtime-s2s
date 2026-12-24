@@ -2,9 +2,10 @@
 
 Sử dụng `encoder.int8.onnx` từ `csukuangfj/sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms-int8`
 để trích continuous hidden states [B, T_12.5Hz, 512] thay vì discrete tokens của Mimi.
-Hỗ trợ cả batch offline (precompute feature trên Kaggle) lẫn streaming chunk 80ms.
+Hỗ trợ đa tiến trình (--workers 4) để tăng tốc precompute trên Kaggle CPU.
 """
 import argparse
+import concurrent.futures
 import json
 import os
 import struct
@@ -12,14 +13,33 @@ import numpy as np
 import onnxruntime as ort
 import torch
 import torchaudio
-from huggingface_hub import hf_hub_download
+from huggingface_hub import HfApi, hf_hub_download
 from tqdm import tqdm
 
 REPO_ID = "csukuangfj/sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms-int8"
 SAMPLE_RATE = 16000
 N_MELS = 80
-CHUNK_MEL_FRAMES = 16   # 16 frames * 10ms = 160ms input window (stride 80ms -> 8 frames -> 12.5 Hz output)
-HOP_SAMPLES = 160       # 10ms @ 16kHz
+CHUNK_MEL_FRAMES = 16
+HOP_SAMPLES = 160
+
+_MEL_TRANSFORM = None
+_WORKER_ENC = None
+
+
+def _get_mel_transform():
+    global _MEL_TRANSFORM
+    if _MEL_TRANSFORM is None:
+        _MEL_TRANSFORM = torchaudio.transforms.MelSpectrogram(
+            sample_rate=SAMPLE_RATE,
+            n_fft=512,
+            win_length=400,
+            hop_length=HOP_SAMPLES,
+            n_mels=N_MELS,
+            f_min=0.0,
+            f_max=8000.0,
+            power=2.0,
+        )
+    return _MEL_TRANSFORM
 
 
 def load_wav_16k(path: str) -> torch.Tensor:
@@ -57,18 +77,8 @@ def load_wav_16k(path: str) -> torch.Tensor:
 
 def compute_log_mel(wav: torch.Tensor) -> np.ndarray:
     """Tính 80-dim log-Mel filterbank chuẩn NeMo [80, T_mel]."""
-    mel_spec = torchaudio.transforms.MelSpectrogram(
-        sample_rate=SAMPLE_RATE,
-        n_fft=512,
-        win_length=400,
-        hop_length=HOP_SAMPLES,
-        n_mels=N_MELS,
-        f_min=0.0,
-        f_max=8000.0,
-        power=2.0,
-    )(wav)
+    mel_spec = _get_mel_transform()(wav)
     log_mel = torch.log(mel_spec.clamp(min=1e-5))
-    # Per-feature normalization (CMVN)
     mean = log_mel.mean(dim=-1, keepdim=True)
     std = log_mel.std(dim=-1, keepdim=True).clamp(min=1e-5)
     norm_mel = (log_mel - mean) / std
@@ -83,19 +93,17 @@ class FastConformerEncoder:
             onnx_path = hf_hub_download(repo_id=REPO_ID, filename="encoder.int8.onnx")
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = num_threads
+        opts.inter_op_num_threads = 1
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         self.sess = ort.InferenceSession(onnx_path, opts, providers=["CPUExecutionProvider"])
-        self.input_names = [i.name for i in self.sess.get_inputs()]
 
     def init_state(self, batch_size: int = 1):
-        """Khởi tạo cache state cho streaming."""
         cache_ch = np.zeros((batch_size, 17, 70, 512), dtype=np.float32)
         cache_tm = np.zeros((batch_size, 17, 512, 8), dtype=np.float32)
         cache_len = np.zeros((batch_size,), dtype=np.int64)
         return cache_ch, cache_tm, cache_len
 
     def encode_chunk(self, mel_chunk: np.ndarray, state):
-        """Chạy 1 chunk log-mel [B, 80, T_chunk] -> hidden states [B, T_out, 512], new_state."""
         cache_ch, cache_tm, cache_len = state
         length = np.full((mel_chunk.shape[0],), mel_chunk.shape[2], dtype=np.int64)
         feeds = {
@@ -106,15 +114,12 @@ class FastConformerEncoder:
             "cache_last_channel_len": cache_len,
         }
         outs = self.sess.run(None, feeds)
-        # outs[0]: encoder_out [B, 512, T_out], outs[1]: encoded_lengths, outs[2..4]: next caches
-        enc_out = np.transpose(outs[0], (0, 2, 1))  # -> [B, T_out, 512]
-        next_state = (outs[2], outs[3], outs[4])
-        return enc_out, next_state
+        enc_out = np.transpose(outs[0], (0, 2, 1))
+        return enc_out, (outs[2], outs[3], outs[4])
 
     def encode_utterance(self, wav_path: str, chunk_frames: int = 16) -> torch.Tensor:
-        """Trích toàn bộ chuỗi continuous hidden states [T_12.5Hz, 512] theo đúng chế độ streaming."""
         wav = load_wav_16k(wav_path)
-        mel = compute_log_mel(wav)  # [80, T_mel]
+        mel = compute_log_mel(wav)
         t_total = mel.shape[1]
         pad = (chunk_frames - (t_total % chunk_frames)) % chunk_frames
         if pad > 0:
@@ -123,31 +128,57 @@ class FastConformerEncoder:
         state = self.init_state(batch_size=1)
         chunks = []
         for s in range(0, mel.shape[1], chunk_frames):
-            chunk = mel[:, s : s + chunk_frames][None, :, :]  # [1, 80, chunk_frames]
+            chunk = mel[:, s : s + chunk_frames][None, :, :]
             enc_out, state = self.encode_chunk(chunk, state)
             chunks.append(enc_out[0])
         feats = np.concatenate(chunks, axis=0) if chunks else np.zeros((0, 512), dtype=np.float32)
         return torch.from_numpy(feats).to(torch.float16)
 
 
-def precompute_manifest(manifest_path: str, root_dir: str, out_dir: str, limit: int = 0):
-    """Cache trước toàn bộ FastConformer features ra file .pt để train trên Kaggle 2x T4 siêu nhanh."""
+def _init_worker(onnx_path: str):
+    global _WORKER_ENC
+    torch.set_num_threads(1)
+    _WORKER_ENC = FastConformerEncoder(onnx_path=onnx_path, num_threads=1)
+
+
+def _process_one(args):
+    idx, wav_path, feat_file = args
+    if not os.path.exists(feat_file):
+        feats = _WORKER_ENC.encode_utterance(wav_path)
+        torch.save(feats, feat_file)
+    return idx
+
+
+def precompute_manifest(manifest_path: str, root_dir: str, out_dir: str, limit: int = 0, workers: int = 4):
+    """Cache trước FastConformer features ra .pt bằng đa tiến trình."""
     os.makedirs(out_dir, exist_ok=True)
-    enc = FastConformerEncoder(num_threads=4)
+    onnx_path = hf_hub_download(repo_id=REPO_ID, filename="encoder.int8.onnx")
+
     with open(manifest_path, encoding="utf-8") as f:
         rows = [json.loads(line) for line in f]
     if limit > 0:
         rows = rows[:limit]
 
+    tasks = []
+    for idx, r in enumerate(rows):
+        wav_path = r["audio"] if os.path.isabs(r["audio"]) else os.path.join(root_dir, r["audio"])
+        feat_file = os.path.join(out_dir, f"{idx:06d}.pt")
+        r["feat_path"] = feat_file
+        tasks.append((idx, wav_path, feat_file))
+
+    if workers > 1:
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=workers, initializer=_init_worker, initargs=(onnx_path,)
+        ) as ex:
+            list(tqdm(ex.map(_process_one, tasks, chunksize=8), total=len(tasks), desc=f"Caching ({workers}w)"))
+    else:
+        _init_worker(onnx_path)
+        for t in tqdm(tasks, desc="Caching (1w)"):
+            _process_one(t)
+
     out_manifest = os.path.join(out_dir, os.path.basename(manifest_path))
     with open(out_manifest, "w", encoding="utf-8") as fw:
-        for idx, r in enumerate(tqdm(rows, desc="Caching FastConformer features")):
-            wav_path = r["audio"] if os.path.isabs(r["audio"]) else os.path.join(root_dir, r["audio"])
-            feat_file = os.path.join(out_dir, f"{idx:06d}.pt")
-            if not os.path.exists(feat_file):
-                feats = enc.encode_utterance(wav_path)
-                torch.save(feats, feat_file)
-            r["feat_path"] = feat_file
+        for r in rows:
             fw.write(json.dumps(r, ensure_ascii=False) + "\n")
     print(f"Saved {len(rows)} cached features to {out_manifest}")
 
@@ -158,5 +189,6 @@ if __name__ == "__main__":
     ap.add_argument("--root", default=".")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--workers", type=int, default=4)
     args = ap.parse_args()
-    precompute_manifest(args.manifest, args.root, args.out_dir, args.limit)
+    precompute_manifest(args.manifest, args.root, args.out_dir, args.limit, args.workers)
