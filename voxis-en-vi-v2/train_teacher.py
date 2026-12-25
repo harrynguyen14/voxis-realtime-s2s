@@ -149,6 +149,7 @@ def main():
                     batch["audio_feats"], batch["audio_mask"],
                     batch["prompt_ids"], batch["target_ids"], batch["target_labels"],
                     mimi_codes=batch["mimi_codes"],
+                    suffix_ids=batch.get("suffix_ids"),
                 )
                 loss = out["loss"] / args.grad_accum
             scaler.scale(loss).backward()

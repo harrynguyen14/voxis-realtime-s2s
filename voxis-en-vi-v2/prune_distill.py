@@ -96,6 +96,7 @@ def main():
                 t_out = teacher(
                     batch["audio_feats"], batch["audio_mask"],
                     batch["prompt_ids"], batch["target_ids"], batch["target_labels"],
+                    suffix_ids=batch.get("suffix_ids"),
                 )
                 t_logits = t_out["logits"][:, t_out["prefix_len"] - 1 : -1, :].to(s_dev)
 
@@ -104,6 +105,7 @@ def main():
                     batch["audio_feats"], batch["audio_mask"],
                     batch["prompt_ids"], batch["target_ids"], batch["target_labels"],
                     mimi_codes=batch["mimi_codes"],
+                    suffix_ids=batch.get("suffix_ids"),
                 )
                 ce_loss = s_out["loss"]
                 s_logits = s_out["logits"][:, s_out["prefix_len"] - 1 : -1, :]

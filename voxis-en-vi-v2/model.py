@@ -17,12 +17,13 @@ class AudioProjector(nn.Module):
         self.fc1 = nn.Linear(d_enc, d_llm, bias=False)
         self.act = nn.GELU()
         self.fc2 = nn.Linear(d_llm, d_llm, bias=False)
+        self.out_norm = nn.RMSNorm(d_llm)
 
     def forward(self, audio_feats: torch.Tensor, audio_mask: torch.Tensor | None = None):
         # audio_feats: [B, T_12.5, 512] -> [B, T_6.25, d_llm]
         p_dtype = self.subsample.weight.dtype
         x = self.subsample(audio_feats.to(p_dtype).transpose(1, 2)).transpose(1, 2)
-        x = self.fc2(self.act(self.fc1(self.norm(x))))
+        x = self.out_norm(self.fc2(self.act(self.fc1(self.norm(x)))))
         if audio_mask is None:
             return x, None
         sub_mask = audio_mask[:, ::2][:, : x.shape[1]]
@@ -66,19 +67,31 @@ class AsymmetricS2S(nn.Module):
     def get_input_embeddings(self):
         return self.llm.get_input_embeddings()
 
-    def build_inputs(self, audio_feats, audio_mask, prompt_ids, target_ids=None, target_labels=None):
+    def build_inputs(self, audio_feats, audio_mask, prompt_ids, target_ids=None, target_labels=None, suffix_ids=None):
         emb_layer = self.get_input_embeddings()
         dev = emb_layer.weight.device
         dtype = emb_layer.weight.dtype
 
         aud_emb, aud_mask = self.projector(audio_feats.to(dev), audio_mask.to(dev))
+        # Gemma3TextScaledWordEmbedding scales token embeddings by sqrt(d_model) (~50.6 for 4B, ~34 for 1B).
+        # Passing inputs_embeds bypasses embed_tokens, so audio embeddings MUST match this scale.
+        scale = getattr(emb_layer, "embed_scale", None)
+        if scale is not None:
+            aud_emb = aud_emb * scale.to(dev, aud_emb.dtype)
         aud_emb = aud_emb.to(dtype)
+
         prm_emb = emb_layer(prompt_ids.to(dev))
         prm_mask = torch.ones_like(prompt_ids, device=dev)
 
-        parts_emb = [aud_emb, prm_emb]
-        parts_mask = [aud_mask, prm_mask]
-        prefix_len = aud_emb.shape[1] + prm_emb.shape[1]
+        parts_emb = [prm_emb, aud_emb]
+        parts_mask = [prm_mask, aud_mask]
+        if suffix_ids is not None:
+            suf_emb = emb_layer(suffix_ids.to(dev))
+            suf_mask = torch.ones_like(suffix_ids, device=dev)
+            parts_emb.append(suf_emb)
+            parts_mask.append(suf_mask)
+
+        prefix_len = sum(p.shape[1] for p in parts_emb)
 
         if target_ids is not None:
             tgt_emb = emb_layer(target_ids.to(dev))
@@ -96,9 +109,9 @@ class AsymmetricS2S(nn.Module):
 
         return inputs_embeds, attention_mask, labels, prefix_len
 
-    def forward(self, audio_feats, audio_mask, prompt_ids, target_ids, target_labels, mimi_codes=None):
+    def forward(self, audio_feats, audio_mask, prompt_ids, target_ids, target_labels, mimi_codes=None, suffix_ids=None):
         inputs_embeds, attention_mask, labels, prefix_len = self.build_inputs(
-            audio_feats, audio_mask, prompt_ids, target_ids, target_labels
+            audio_feats, audio_mask, prompt_ids, target_ids, target_labels, suffix_ids=suffix_ids
         )
         out = self.llm(
             inputs_embeds=inputs_embeds,
@@ -120,8 +133,10 @@ class AsymmetricS2S(nn.Module):
         return {"loss": loss, "text_loss": out.loss, "talker_loss": talker_loss, "logits": out.logits, "hidden_states": out.hidden_states, "prefix_len": prefix_len}
 
     @torch.no_grad()
-    def generate_text(self, audio_feats, audio_mask, prompt_ids, tokenizer, max_new_tokens: int = 128):
-        inputs_embeds, attention_mask, _, _ = self.build_inputs(audio_feats, audio_mask, prompt_ids)
+    def generate_text(self, audio_feats, audio_mask, prompt_ids, tokenizer, max_new_tokens: int = 128, suffix_ids=None):
+        inputs_embeds, attention_mask, _, _ = self.build_inputs(
+            audio_feats, audio_mask, prompt_ids, suffix_ids=suffix_ids
+        )
         emb_layer = self.get_input_embeddings()
         dev = inputs_embeds.device
         b_size = inputs_embeds.shape[0]

@@ -6,7 +6,8 @@ from torch.utils.data import Dataset
 
 from audio_encoder import FastConformerEncoder
 
-PROMPT_PREFIX = "Translate English speech to Vietnamese:\n"
+PROMPT_PREFIX = "<start_of_turn>user\nTranslate the following English speech into natural Vietnamese:\n"
+PROMPT_SUFFIX = "<end_of_turn>\n<start_of_turn>model\n"
 
 
 class S2SV3Dataset(Dataset):
@@ -60,6 +61,8 @@ def make_collate_fn(tokenizer, max_audio_frames: int = 375, max_text_len: int = 
 
         prompt_ids = tokenizer(PROMPT_PREFIX, add_special_tokens=True).input_ids
         prompt_len = len(prompt_ids)
+        suffix_ids = tokenizer(PROMPT_SUFFIX, add_special_tokens=False).input_ids
+        suffix_len = len(suffix_ids)
 
         text_seqs = []
         for i, item in enumerate(batch):
@@ -89,6 +92,7 @@ def make_collate_fn(tokenizer, max_audio_frames: int = 375, max_text_len: int = 
             "audio_feats": audio_feats,
             "audio_mask": audio_mask,
             "prompt_ids": torch.tensor(prompt_ids, dtype=torch.long).unsqueeze(0).expand(b_size, prompt_len),
+            "suffix_ids": torch.tensor(suffix_ids, dtype=torch.long).unsqueeze(0).expand(b_size, suffix_len),
             "target_ids": target_ids,
             "target_labels": target_labels,
             "vi_texts": [x["vi_text"] for x in batch],

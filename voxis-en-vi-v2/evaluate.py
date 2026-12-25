@@ -48,7 +48,10 @@ def main():
     preds, refs = [], []
     t0 = time.perf_counter()
     for batch in tqdm(dl, desc="Evaluating v3"):
-        out = model.generate_text(batch["audio_feats"], batch["audio_mask"], batch["prompt_ids"], tok)
+        out = model.generate_text(
+            batch["audio_feats"], batch["audio_mask"], batch["prompt_ids"], tok,
+            suffix_ids=batch.get("suffix_ids"),
+        )
         preds.extend(out)
         refs.extend(batch["vi_texts"])
     elapsed = time.perf_counter() - t0
