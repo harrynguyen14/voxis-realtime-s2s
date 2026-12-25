@@ -130,7 +130,7 @@ def main():
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
-    scaler = torch.amp.GradScaler("cuda")
+    scaler = torch.amp.GradScaler("cuda", init_scale=1024.0)
 
     global_step, start_epoch = 0, 0
     if args.resume and args.init_dir:
