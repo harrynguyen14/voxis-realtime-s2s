@@ -73,11 +73,7 @@ class AsymmetricS2S(nn.Module):
         dtype = emb_layer.weight.dtype
 
         aud_emb, aud_mask = self.projector(audio_feats.to(dev), audio_mask.to(dev))
-        # Gemma3TextScaledWordEmbedding scales token embeddings by sqrt(d_model) (~50.6 for 4B, ~34 for 1B).
-        # Passing inputs_embeds bypasses embed_tokens, so audio embeddings MUST match this scale.
-        scale = getattr(emb_layer, "embed_scale", None)
-        if scale is not None:
-            aud_emb = aud_emb * scale.to(dev, aud_emb.dtype)
+        # out_norm (RMSNorm) trong AudioProjector đã chuẩn hóa RMS = 1.0, khớp 1:1 với emb(ids) (~1.02).
         aud_emb = aud_emb.to(dtype)
 
         prm_emb = emb_layer(prompt_ids.to(dev))
