@@ -85,6 +85,7 @@ def main():
     ap.add_argument("--max-samples", type=int, default=0)
     ap.add_argument("--save-every", type=int, default=500)
     ap.add_argument("--keep-ckpts", type=int, default=2, help="Giữ tối đa N checkpoint mới nhất trên ổ đĩa tránh tràn 19.5GB")
+    ap.add_argument("--mix-asr", type=float, default=0.25, help="Tỷ lệ trộn ASR ở Stage 2 để LLM không quên audio")
     ap.add_argument("--hf-repo", default="", help="Tự động đẩy mỗi checkpoint lên HF (vd: harryrobert/voxis-v1)")
     args = ap.parse_args()
 
@@ -123,7 +124,9 @@ def main():
         model.talker.load_state_dict(torch.load(os.path.join(args.init_dir, "talker.pt"), map_location=dev, weights_only=True))
 
     ds = S2SV3Dataset(args.manifest, args.root, max_samples=args.max_samples)
-    dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, collate_fn=make_collate_fn(tok))
+    task = "asr" if args.stage == 1 else "translate"
+    mix_asr = 0.0 if args.stage == 1 else args.mix_asr
+    dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, collate_fn=make_collate_fn(tok, task=task, mix_asr=mix_asr))
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)

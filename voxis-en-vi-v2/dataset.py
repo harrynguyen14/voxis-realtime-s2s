@@ -1,12 +1,14 @@
-"""Dataset & Collate cho S2S En->Vi v3 (Kiểu 3: FastConformer continuous + Text Vi + optional Mimi codes)."""
+"""Dataset & Collate cho S2S En->Vi v2 (Kiểu 3: FastConformer continuous + ASR/Translate + Mimi codes)."""
 import json
 import os
+import random
 import torch
 from torch.utils.data import Dataset
 
 from audio_encoder import FastConformerEncoder
 
-PROMPT_PREFIX = "<start_of_turn>user\nTranslate the following English speech into natural Vietnamese:\n"
+ASR_PREFIX = "<start_of_turn>user\nTranscribe the following English speech:\n"
+TRANS_PREFIX = "<start_of_turn>user\nTranslate the following English speech into natural Vietnamese:\n"
 PROMPT_SUFFIX = "<end_of_turn>\n<start_of_turn>model\n"
 
 
@@ -42,14 +44,14 @@ class S2SV3Dataset(Dataset):
         return {
             "id": r.get("id", str(idx)),
             "audio_feats": audio_feats.float(),  # [T_12.5Hz, 512]
-            "src_text": r.get("src_text", ""),
-            "vi_text": r["vi_text"],
+            "src_text": r.get("src_text", "").strip(),
+            "vi_text": r["vi_text"].strip(),
             "mimi_codes": mimi_codes,            # optional [8, T_mimi]
         }
 
 
-def make_collate_fn(tokenizer, max_audio_frames: int = 375, max_text_len: int = 160):
-    """Đóng gói batch: pad audio_feats [B, T_a, 512], text_ids [B, L_t], audio_mask."""
+def make_collate_fn(tokenizer, max_audio_frames: int = 375, max_text_len: int = 160, task: str = "translate", mix_asr: float = 0.0):
+    """Đóng gói batch: task='asr' (Stage 1), 'translate' (Eval/Stage 2), hoặc mix_asr > 0 để chống quên audio."""
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
     eos_id = tokenizer.eos_token_id
 
@@ -59,7 +61,17 @@ def make_collate_fn(tokenizer, max_audio_frames: int = 375, max_text_len: int = 
         audio_feats = torch.zeros(b_size, t_max, 512, dtype=torch.float32)
         audio_mask = torch.zeros(b_size, t_max, dtype=torch.long)
 
-        prompt_ids = tokenizer(PROMPT_PREFIX, add_special_tokens=True).input_ids
+        use_asr = (task == "asr") or (mix_asr > 0 and random.random() < mix_asr)
+        if use_asr and all(x["src_text"] for x in batch):
+            prefix_str = ASR_PREFIX
+            targets = [x["src_text"] for x in batch]
+            is_asr_batch = True
+        else:
+            prefix_str = TRANS_PREFIX
+            targets = [x["vi_text"] for x in batch]
+            is_asr_batch = False
+
+        prompt_ids = tokenizer(prefix_str, add_special_tokens=True).input_ids
         prompt_len = len(prompt_ids)
         suffix_ids = tokenizer(PROMPT_SUFFIX, add_special_tokens=False).input_ids
         suffix_len = len(suffix_ids)
@@ -69,8 +81,8 @@ def make_collate_fn(tokenizer, max_audio_frames: int = 375, max_text_len: int = 
             af = item["audio_feats"][:t_max]
             audio_feats[i, : af.shape[0]] = af
             audio_mask[i, : af.shape[0]] = 1
-            vi_ids = tokenizer(item["vi_text"], add_special_tokens=False).input_ids[: max_text_len - 1]
-            text_seqs.append(vi_ids + [eos_id])
+            tgt_ids = tokenizer(targets[i], add_special_tokens=False).input_ids[: max_text_len - 1]
+            text_seqs.append(tgt_ids + [eos_id])
 
         l_max = max(len(s) for s in text_seqs)
         target_ids = torch.full((b_size, l_max), pad_id, dtype=torch.long)
@@ -79,7 +91,7 @@ def make_collate_fn(tokenizer, max_audio_frames: int = 375, max_text_len: int = 
             target_ids[i, : len(seq)] = torch.tensor(seq, dtype=torch.long)
             target_labels[i, : len(seq)] = torch.tensor(seq, dtype=torch.long)
 
-        has_mimi = all(x["mimi_codes"] is not None for x in batch)
+        has_mimi = (not is_asr_batch) and all(x["mimi_codes"] is not None for x in batch)
         mimi_codes = None
         if has_mimi:
             m_max = max(x["mimi_codes"].shape[1] for x in batch)
@@ -95,7 +107,7 @@ def make_collate_fn(tokenizer, max_audio_frames: int = 375, max_text_len: int = 
             "suffix_ids": torch.tensor(suffix_ids, dtype=torch.long).unsqueeze(0).expand(b_size, suffix_len),
             "target_ids": target_ids,
             "target_labels": target_labels,
-            "vi_texts": [x["vi_text"] for x in batch],
+            "vi_texts": targets,
             "mimi_codes": mimi_codes,
         }
 

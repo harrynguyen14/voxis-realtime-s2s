@@ -21,6 +21,7 @@ def main():
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--root", default=".")
     ap.add_argument("--n", type=int, default=200)
+    ap.add_argument("--task", default="translate", choices=["translate", "asr"])
     ap.add_argument("--out-jsonl", default="")
     args = ap.parse_args()
 
@@ -43,7 +44,7 @@ def main():
     model.eval()
 
     ds = S2SV3Dataset(args.manifest, args.root, max_samples=args.n)
-    dl = DataLoader(ds, batch_size=1, shuffle=False, collate_fn=make_collate_fn(tok))
+    dl = DataLoader(ds, batch_size=1, shuffle=False, collate_fn=make_collate_fn(tok, task=args.task))
 
     preds, refs = [], []
     t0 = time.perf_counter()
