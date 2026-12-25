@@ -122,12 +122,50 @@ class AsymmetricS2S(nn.Module):
     @torch.no_grad()
     def generate_text(self, audio_feats, audio_mask, prompt_ids, tokenizer, max_new_tokens: int = 128):
         inputs_embeds, attention_mask, _, _ = self.build_inputs(audio_feats, audio_mask, prompt_ids)
-        out_ids = self.llm.generate(
+        emb_layer = self.get_input_embeddings()
+        dev = inputs_embeds.device
+        b_size = inputs_embeds.shape[0]
+
+        stop_ids = {tokenizer.eos_token_id}
+        eot_id = tokenizer.convert_tokens_to_ids("<end_of_turn>")
+        if isinstance(eot_id, int) and eot_id >= 0:
+            stop_ids.add(eot_id)
+
+        # Prefill với KV-cache (tránh lỗi Gemma3ForConditionalGeneration.generate không nhận inputs_embeds)
+        out = self.llm(
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-            pad_token_id=tokenizer.eos_token_id,
-            eos_token_id=tokenizer.eos_token_id,
+            use_cache=True,
+            return_dict=True,
         )
-        return [tokenizer.decode(seq, skip_special_tokens=True).strip() for seq in out_ids]
+        past_kv = out.past_key_values
+        next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+
+        generated = [[] for _ in range(b_size)]
+        finished = [False] * b_size
+        cur_mask = attention_mask
+
+        for _ in range(max_new_tokens):
+            tok_list = next_tok.squeeze(-1).tolist()
+            for i, tid in enumerate(tok_list):
+                if not finished[i]:
+                    if tid in stop_ids:
+                        finished[i] = True
+                    else:
+                        generated[i].append(tid)
+            if all(finished):
+                break
+
+            next_emb = emb_layer(next_tok.to(dev))
+            cur_mask = torch.cat([cur_mask, torch.ones((b_size, 1), dtype=cur_mask.dtype, device=dev)], dim=1)
+            out = self.llm(
+                inputs_embeds=next_emb,
+                attention_mask=cur_mask,
+                past_key_values=past_kv,
+                use_cache=True,
+                return_dict=True,
+            )
+            past_kv = out.past_key_values
+            next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+
+        return [tokenizer.decode(seq, skip_special_tokens=True).strip() for seq in generated]
