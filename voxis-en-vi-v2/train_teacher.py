@@ -1,6 +1,8 @@
 """Stage 1 (Projector Alignment) & Stage 2 (QLoRA SFT + Talker) trên Kaggle 2x T4."""
 import argparse
+import glob
 import os
+import shutil
 import torch
 from huggingface_hub import HfApi
 from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
@@ -41,7 +43,16 @@ def upload_ckpt_hf(step_dir: str, hf_repo: str, stage: int):
     print(f"[HF Uploaded] {step_dir} -> {hf_repo}", flush=True)
 
 
-def save_ckpt(model: AsymmetricS2S, opt, scaler, out_dir: str, step: int, epoch: int, hf_repo: str = "", stage: int = 1):
+def cleanup_old_ckpts(out_dir: str, keep_ckpts: int):
+    if keep_ckpts <= 0:
+        return
+    ckpts = sorted(glob.glob(os.path.join(out_dir, "step_*")), key=lambda p: int(p.split("_")[-1]))
+    for old_dir in ckpts[:-keep_ckpts]:
+        shutil.rmtree(old_dir, ignore_errors=True)
+        print(f"[Cleaned old checkpoint] {old_dir}", flush=True)
+
+
+def save_ckpt(model: AsymmetricS2S, opt, scaler, out_dir: str, step: int, epoch: int, hf_repo: str = "", stage: int = 1, keep_ckpts: int = 2):
     step_dir = os.path.join(out_dir, f"step_{step}")
     os.makedirs(step_dir, exist_ok=True)
     torch.save(model.projector.state_dict(), os.path.join(step_dir, "projector.pt"))
@@ -55,6 +66,7 @@ def save_ckpt(model: AsymmetricS2S, opt, scaler, out_dir: str, step: int, epoch:
     )
     print(f"[Saved checkpoint] {step_dir}", flush=True)
     upload_ckpt_hf(step_dir, hf_repo, stage)
+    cleanup_old_ckpts(out_dir, keep_ckpts)
 
 
 def main():
@@ -72,6 +84,7 @@ def main():
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--max-samples", type=int, default=0)
     ap.add_argument("--save-every", type=int, default=500)
+    ap.add_argument("--keep-ckpts", type=int, default=2, help="Giữ tối đa N checkpoint mới nhất trên ổ đĩa tránh tràn 19.5GB")
     ap.add_argument("--hf-repo", default="", help="Tự động đẩy mỗi checkpoint lên HF (vd: harryrobert/voxis-v1)")
     args = ap.parse_args()
 
@@ -149,9 +162,9 @@ def main():
                 global_step += 1
                 pbar.set_postfix(loss=f"{loss.item() * args.grad_accum:.4f}")
                 if global_step % args.save_every == 0:
-                    save_ckpt(model, opt, scaler, args.out_dir, global_step, ep, args.hf_repo, args.stage)
+                    save_ckpt(model, opt, scaler, args.out_dir, global_step, ep, args.hf_repo, args.stage, args.keep_ckpts)
 
-    save_ckpt(model, opt, scaler, args.out_dir, global_step, args.epochs, args.hf_repo, args.stage)
+    save_ckpt(model, opt, scaler, args.out_dir, global_step, args.epochs, args.hf_repo, args.stage, args.keep_ckpts)
 
 
 if __name__ == "__main__":

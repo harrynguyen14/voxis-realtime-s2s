@@ -20,7 +20,8 @@ class AudioProjector(nn.Module):
 
     def forward(self, audio_feats: torch.Tensor, audio_mask: torch.Tensor | None = None):
         # audio_feats: [B, T_12.5, 512] -> [B, T_6.25, d_llm]
-        x = self.subsample(audio_feats.transpose(1, 2)).transpose(1, 2)
+        p_dtype = self.subsample.weight.dtype
+        x = self.subsample(audio_feats.to(p_dtype).transpose(1, 2)).transpose(1, 2)
         x = self.fc2(self.act(self.fc1(self.norm(x))))
         if audio_mask is None:
             return x, None
@@ -43,7 +44,7 @@ class StreamingTalker(nn.Module):
         self.cb_heads = nn.ModuleList([nn.Linear(d_talker, MIMI_CARD, bias=False) for _ in range(N_CB)])
 
     def forward(self, hidden_states: torch.Tensor):
-        h = self.in_proj(hidden_states)
+        h = self.in_proj(hidden_states.to(self.in_proj.weight.dtype))
         seq_len = h.shape[1]
         causal_mask = torch.triu(torch.ones(seq_len, seq_len, device=h.device, dtype=torch.bool), diagonal=1)
         h = self.trunk(h, mask=causal_mask)
@@ -70,7 +71,8 @@ class AsymmetricS2S(nn.Module):
         dev = emb_layer.weight.device
         dtype = emb_layer.weight.dtype
 
-        aud_emb, aud_mask = self.projector(audio_feats.to(dev, dtype), audio_mask.to(dev))
+        aud_emb, aud_mask = self.projector(audio_feats.to(dev), audio_mask.to(dev))
+        aud_emb = aud_emb.to(dtype)
         prm_emb = emb_layer(prompt_ids.to(dev))
         prm_mask = torch.ones_like(prompt_ids, device=dev)
 
