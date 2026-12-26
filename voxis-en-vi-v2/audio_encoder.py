@@ -1,8 +1,9 @@
 """Continuous Streaming Audio Encoder (FastConformer Cache-Aware 80ms, 12.5 Hz, d=512).
 
 Sử dụng `encoder.int8.onnx` từ `csukuangfj/sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms-int8`
-để trích continuous hidden states [B, T_12.5Hz, 512] thay vì discrete tokens của Mimi.
-Hỗ trợ đa tiến trình (--workers 4) để tăng tốc precompute trên Kaggle CPU.
+theo đúng chuẩn metadata NeMo/sherpa-onnx:
+- preemphasis=0.97, log(mel + 2^-24), normalize_type='' (KHÔNG CMVN)
+- window_size=25, chunk_shift=16 (xuất continuous hidden states [B, T_12.5Hz, 512]).
 """
 import argparse
 import concurrent.futures
@@ -13,14 +14,15 @@ import numpy as np
 import onnxruntime as ort
 import torch
 import torchaudio
-from huggingface_hub import HfApi, hf_hub_download
+from huggingface_hub import hf_hub_download
 from tqdm import tqdm
 
 REPO_ID = "csukuangfj/sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms-int8"
 SAMPLE_RATE = 16000
 N_MELS = 80
-CHUNK_MEL_FRAMES = 16
-HOP_SAMPLES = 160
+WINDOW_SIZE = 25   # 250ms window (metadata window_size=25)
+CHUNK_SHIFT = 16   # 160ms stride (metadata chunk_shift=16)
+HOP_SAMPLES = 160  # 10ms @ 16kHz
 
 _MEL_TRANSFORM = None
 _WORKER_ENC = None
@@ -38,6 +40,8 @@ def _get_mel_transform():
             f_min=0.0,
             f_max=8000.0,
             power=2.0,
+            mel_scale="htk",
+            norm=None,
         )
     return _MEL_TRANSFORM
 
@@ -76,13 +80,11 @@ def load_wav_16k(path: str) -> torch.Tensor:
 
 
 def compute_log_mel(wav: torch.Tensor) -> np.ndarray:
-    """Tính 80-dim log-Mel filterbank chuẩn NeMo [80, T_mel]."""
-    mel_spec = _get_mel_transform()(wav)
-    log_mel = torch.log(mel_spec.clamp(min=1e-5))
-    mean = log_mel.mean(dim=-1, keepdim=True)
-    std = log_mel.std(dim=-1, keepdim=True).clamp(min=1e-5)
-    norm_mel = (log_mel - mean) / std
-    return norm_mel.squeeze(0).numpy().astype(np.float32)
+    """Tính 80-dim log-Mel chuẩn NeMo (preemphasis 0.97, guard 2^-24, không CMVN) [80, T_mel]."""
+    wav_p = torch.cat([wav[:, :1], wav[:, 1:] - 0.97 * wav[:, :-1]], dim=1)
+    mel_spec = _get_mel_transform()(wav_p)
+    log_mel = torch.log(mel_spec + 2.0 ** -24)
+    return log_mel.squeeze(0).numpy().astype(np.float32)
 
 
 class FastConformerEncoder:
@@ -117,25 +119,28 @@ class FastConformerEncoder:
         enc_out = np.transpose(outs[0], (0, 2, 1))
         return enc_out, (outs[2], outs[3], outs[4])
 
-    def encode_wav_tensor(self, wav: torch.Tensor, chunk_frames: int = 16) -> torch.Tensor:
-        """Trích continuous hidden states [T_12.5Hz, 512] trực tiếp từ tensor 16kHz [1, N]."""
+    def encode_wav_tensor(self, wav: torch.Tensor) -> torch.Tensor:
+        """Trích continuous hidden states [T_12.5Hz, 512] theo đúng window_size=25, chunk_shift=16."""
         mel = compute_log_mel(wav)
         t_total = mel.shape[1]
-        pad = (chunk_frames - (t_total % chunk_frames)) % chunk_frames
-        if pad > 0:
-            mel = np.pad(mel, ((0, 0), (0, pad)), mode="constant")
+        if t_total < WINDOW_SIZE:
+            mel = np.pad(mel, ((0, 0), (0, WINDOW_SIZE - t_total)), mode="constant")
+        else:
+            rem = (t_total - WINDOW_SIZE) % CHUNK_SHIFT
+            if rem != 0:
+                mel = np.pad(mel, ((0, 0), (0, CHUNK_SHIFT - rem)), mode="constant")
 
         state = self.init_state(batch_size=1)
         chunks = []
-        for s in range(0, mel.shape[1], chunk_frames):
-            chunk = mel[:, s : s + chunk_frames][None, :, :]
+        for s in range(0, mel.shape[1] - WINDOW_SIZE + 1, CHUNK_SHIFT):
+            chunk = mel[:, s : s + WINDOW_SIZE][None, :, :]
             enc_out, state = self.encode_chunk(chunk, state)
             chunks.append(enc_out[0])
         feats = np.concatenate(chunks, axis=0) if chunks else np.zeros((0, 512), dtype=np.float32)
         return torch.from_numpy(feats).to(torch.float16)
 
-    def encode_utterance(self, wav_path: str, chunk_frames: int = 16) -> torch.Tensor:
-        return self.encode_wav_tensor(load_wav_16k(wav_path), chunk_frames=chunk_frames)
+    def encode_utterance(self, wav_path: str) -> torch.Tensor:
+        return self.encode_wav_tensor(load_wav_16k(wav_path))
 
 
 def _init_worker(onnx_path: str):
