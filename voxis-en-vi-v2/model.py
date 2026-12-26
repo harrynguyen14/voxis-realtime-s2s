@@ -109,16 +109,17 @@ class AsymmetricS2S(nn.Module):
         inputs_embeds, attention_mask, labels, prefix_len = self.build_inputs(
             audio_feats, audio_mask, prompt_ids, target_ids, target_labels, suffix_ids=suffix_ids
         )
+        need_hidden = self.talker is not None and mimi_codes is not None
         out = self.llm(
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
             labels=labels,
-            output_hidden_states=True,
+            output_hidden_states=need_hidden,
             return_dict=True,
         )
         loss = out.loss
         talker_loss = None
-        if self.talker is not None and mimi_codes is not None:
+        if need_hidden:
             talker_dev = next(self.talker.parameters()).device
             tgt_hidden = out.hidden_states[-1][:, prefix_len:, :].to(talker_dev)
             cb_logits = self.talker(tgt_hidden)  # [B, L_t, 8, MIMI_CARD]
