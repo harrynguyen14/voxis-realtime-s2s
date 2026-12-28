@@ -121,7 +121,8 @@ class AsymmetricS2S(nn.Module):
         talker_loss = None
         if need_hidden:
             talker_dev = next(self.talker.parameters()).device
-            tgt_hidden = out.hidden_states[-1][:, prefix_len:, :].to(talker_dev)
+            # Detach hidden_states để nhiễu gradient từ 8 Mimi codebooks không làm hỏng khả năng dịch của Thinker
+            tgt_hidden = out.hidden_states[-1][:, prefix_len:, :].detach().to(talker_dev)
             cb_logits = self.talker(tgt_hidden)  # [B, L_t, 8, MIMI_CARD]
             t_min = min(cb_logits.shape[1], mimi_codes.shape[2])
             tgt_codes = mimi_codes[:, :, :t_min].permute(0, 2, 1).to(cb_logits.device)  # [B, t_min, 8]
