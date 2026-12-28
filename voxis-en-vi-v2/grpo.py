@@ -42,9 +42,9 @@ def main():
     student.projector.load_state_dict(torch.load(os.path.join(args.student_dir, "projector.pt"), map_location=dev, weights_only=True))
 
     ds = S2SV3Dataset(args.manifest, args.root)
-    dl = DataLoader(ds, batch_size=1, shuffle=True, collate_fn=make_collate_fn(tok))
+    dl = DataLoader(ds, batch_size=1, shuffle=True, collate_fn=make_collate_fn(tok, task="translate"))
     opt = torch.optim.AdamW(student.parameters(), lr=args.lr)
-    scaler = torch.amp.GradScaler("cuda")
+    scaler = torch.amp.GradScaler("cuda", init_scale=1024.0)
 
     step = 0
     pbar = tqdm(total=args.steps, desc="GRPO v3")
@@ -55,7 +55,8 @@ def main():
             student.eval()
             with torch.no_grad():
                 inputs_embeds, attn_mask, _, _ = student.build_inputs(
-                    batch["audio_feats"], batch["audio_mask"], batch["prompt_ids"]
+                    batch["audio_feats"], batch["audio_mask"], batch["prompt_ids"],
+                    suffix_ids=batch.get("suffix_ids"),
                 )
                 rep_embeds = inputs_embeds.expand(args.group_size, -1, -1)
                 rep_mask = attn_mask.expand(args.group_size, -1)
@@ -90,6 +91,7 @@ def main():
                     batch["prompt_ids"].expand(args.group_size, -1),
                     gen_ids,
                     tgt_labels,
+                    suffix_ids=batch["suffix_ids"].expand(args.group_size, -1) if batch.get("suffix_ids") is not None else None,
                 )
                 logits = out["logits"][:, out["prefix_len"] - 1 : -1, :]
                 logp = F.log_softmax(logits, dim=-1)

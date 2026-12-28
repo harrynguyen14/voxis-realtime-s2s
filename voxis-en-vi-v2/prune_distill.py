@@ -82,10 +82,10 @@ def main():
     student = AsymmetricS2S(s_llm, d_enc=512, use_talker=True).to(s_dev)
 
     ds = S2SV3Dataset(args.manifest, args.root, max_samples=args.max_samples)
-    dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, collate_fn=make_collate_fn(tok))
+    dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, collate_fn=make_collate_fn(tok, task="translate", mix_asr=0.25))
 
     opt = torch.optim.AdamW(student.parameters(), lr=args.lr, weight_decay=0.01)
-    scaler = torch.amp.GradScaler("cuda")
+    scaler = torch.amp.GradScaler("cuda", init_scale=1024.0)
     T = args.temp
 
     opt.zero_grad()
