@@ -75,10 +75,12 @@ def main():
     for p in teacher.parameters():
         p.requires_grad = False
 
-    # 2. Load & Prune Student
-    s_llm = AutoModelForCausalLM.from_pretrained(args.student_id, dtype=torch.float16, use_kernels=False).to(s_dev)
+    # 2. Load & Prune Student (FP32 master weights cho GradScaler + autocast FP16, bật gradient checkpointing)
+    s_llm = AutoModelForCausalLM.from_pretrained(args.student_id, dtype=torch.float32, use_kernels=False).to(s_dev)
     if args.prune_layers > 0:
         s_llm = prune_student_layers(s_llm, args.prune_layers)
+    s_llm.gradient_checkpointing_enable()
+    s_llm.enable_input_require_grads()
     student = AsymmetricS2S(s_llm, d_enc=512, use_talker=True).to(s_dev)
 
     ds = S2SV3Dataset(args.manifest, args.root, max_samples=args.max_samples)
@@ -99,6 +101,7 @@ def main():
                     suffix_ids=batch.get("suffix_ids"),
                 )
                 t_logits = t_out["logits"][:, t_out["prefix_len"] - 1 : -1, :].to(s_dev)
+                del t_out
 
             with torch.amp.autocast("cuda", dtype=torch.float16):
                 s_out = student(

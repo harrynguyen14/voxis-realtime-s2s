@@ -37,7 +37,9 @@ def main():
     os.makedirs(args.out_dir, exist_ok=True)
     dev = torch.device("cuda:0")
     tok = AutoTokenizer.from_pretrained(os.path.join(args.student_dir, "llm"))
-    llm = AutoModelForCausalLM.from_pretrained(os.path.join(args.student_dir, "llm"), dtype=torch.float16, use_kernels=False).to(dev)
+    llm = AutoModelForCausalLM.from_pretrained(os.path.join(args.student_dir, "llm"), dtype=torch.float32, use_kernels=False).to(dev)
+    llm.gradient_checkpointing_enable()
+    llm.enable_input_require_grads()
     student = AsymmetricS2S(llm, d_enc=512, use_talker=False).to(dev)
     student.projector.load_state_dict(torch.load(os.path.join(args.student_dir, "projector.pt"), map_location=dev, weights_only=True))
 
