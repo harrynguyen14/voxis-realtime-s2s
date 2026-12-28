@@ -45,7 +45,11 @@ def main():
 
     ds = S2SV3Dataset(args.manifest, args.root)
     dl = DataLoader(ds, batch_size=1, shuffle=True, collate_fn=make_collate_fn(tok, task="translate"))
-    opt = torch.optim.AdamW(student.parameters(), lr=args.lr)
+    try:
+        import bitsandbytes as bnb
+        opt = bnb.optim.AdamW8bit(student.parameters(), lr=args.lr)
+    except Exception:
+        opt = torch.optim.AdamW(student.parameters(), lr=args.lr)
     scaler = torch.amp.GradScaler("cuda", init_scale=1024.0)
 
     step = 0

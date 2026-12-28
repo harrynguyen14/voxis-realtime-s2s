@@ -86,7 +86,12 @@ def main():
     ds = S2SV3Dataset(args.manifest, args.root, max_samples=args.max_samples)
     dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, collate_fn=make_collate_fn(tok, task="translate", mix_asr=0.25))
 
-    opt = torch.optim.AdamW(student.parameters(), lr=args.lr, weight_decay=0.01)
+    try:
+        import bitsandbytes as bnb
+        opt = bnb.optim.AdamW8bit(student.parameters(), lr=args.lr, weight_decay=0.01)
+        print("[Optimizer] Using bnb.optim.AdamW8bit", flush=True)
+    except Exception:
+        opt = torch.optim.AdamW(student.parameters(), lr=args.lr, weight_decay=0.01)
     scaler = torch.amp.GradScaler("cuda", init_scale=1024.0)
     T = args.temp
 
@@ -113,11 +118,17 @@ def main():
                 ce_loss = s_out["loss"]
                 s_logits = s_out["logits"][:, s_out["prefix_len"] - 1 : -1, :]
 
-                mask = (batch["target_labels"].to(s_dev) != -100).unsqueeze(-1)
+                mask_2d = batch["target_labels"].to(s_dev) != -100
                 v_min = min(s_logits.shape[-1], t_logits.shape[-1])
-                s_logp = F.log_softmax(s_logits[..., :v_min] / T, dim=-1)
-                t_prob = F.softmax(t_logits[..., :v_min] / T, dim=-1)
-                kl_loss = (F.kl_div(s_logp, t_prob, reduction="none") * mask).sum() / mask.sum().clamp(min=1) * (T * T)
+                s_valid = s_logits[..., :v_min][mask_2d]
+                t_valid = t_logits[..., :v_min][mask_2d]
+                del t_logits, s_logits
+                if s_valid.numel() > 0:
+                    s_logp = F.log_softmax(s_valid / T, dim=-1)
+                    t_prob = F.softmax(t_valid / T, dim=-1)
+                    kl_loss = F.kl_div(s_logp, t_prob, reduction="batchmean") * (T * T)
+                else:
+                    kl_loss = ce_loss.new_zeros(())
 
                 loss = ((1.0 - args.alpha_kd) * ce_loss + args.alpha_kd * kl_loss) / args.grad_accum
 
