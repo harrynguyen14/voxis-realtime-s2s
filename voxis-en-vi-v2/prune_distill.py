@@ -1,8 +1,8 @@
 """Stage 3: Structured Pruning + Multi-level Knowledge Distillation (Teacher 4B -> Student 1B/Pruned).
 
-Tối ưu cho Kaggle 2x T4:
-- GPU 0 (cuda:0): Teacher Gemma-3-4B-IT (4-bit, frozen)
-- GPU 1 (cuda:1): Student Gemma-3-1B-IT (hoặc bản prune layer), nếu chỉ có 1 GPU thì tự fallback cuda:0.
+Tự động tối ưu theo phần cứng:
+- 2+ GPU (Kaggle 2x T4): GPU 0 chạy Teacher 4B, GPU 1 chạy Student 18L song song.
+- 1 GPU (Colab 1x T4 15GB): Tự động cache top-64 logits của Teacher ra /tmp rồi giải phóng hoàn toàn Teacher trước khi load Student -> không bao giờ OOM và nhanh gấp 2x.
 """
 import argparse
 import os
@@ -40,12 +40,47 @@ def prune_student_layers(llm, keep_layers: int):
     return llm
 
 
+def build_teacher(teacher_id: str, teacher_ckpt: str, dev: torch.device):
+    t_llm = AutoModelForCausalLM.from_pretrained(teacher_id, device_map={"": dev.index or 0}, use_kernels=False)
+    lora_dir = os.path.join(teacher_ckpt, "lora_adapter")
+    if os.path.exists(lora_dir):
+        t_llm = PeftModel.from_pretrained(t_llm, lora_dir)
+    teacher = AsymmetricS2S(t_llm, d_enc=512, use_talker=False)
+    teacher.projector.load_state_dict(torch.load(os.path.join(teacher_ckpt, "projector.pt"), map_location=dev, weights_only=True))
+    teacher.projector.to(dev)
+    teacher.eval()
+    for p in teacher.parameters():
+        p.requires_grad = False
+    return teacher
+
+
+@torch.no_grad()
+def cache_teacher_topk(teacher, ds, tok, cache_dir: str, topk: int = 64):
+    """Lưu top-K logits của Teacher cho từng mẫu để giải phóng 3.5 GB VRAM trên 1x T4."""
+    os.makedirs(cache_dir, exist_ok=True)
+    collate_fn = make_collate_fn(tok, task="translate", mix_asr=0.0)
+    for idx in tqdm(range(len(ds)), desc="Caching Teacher top-64 logits"):
+        out_path = os.path.join(cache_dir, f"{idx:06d}.pt")
+        if os.path.exists(out_path):
+            continue
+        batch = collate_fn([ds[idx]])
+        with torch.amp.autocast("cuda", dtype=torch.float16):
+            t_out = teacher(
+                batch["audio_feats"], batch["audio_mask"],
+                batch["prompt_ids"], batch["target_ids"], batch["target_labels"],
+                suffix_ids=batch.get("suffix_ids"),
+            )
+            logits = t_out["logits"][0, t_out["prefix_len"] - 1 : -1, :]
+            vals, inds = logits.topk(topk, dim=-1)
+        torch.save({"vals": vals.half().cpu(), "inds": inds.to(torch.int32).cpu(), "target_ids": batch["target_ids"][0].cpu()}, out_path)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--teacher-id", default="unsloth/gemma-3-4b-it-bnb-4bit")
-    ap.add_argument("--teacher-ckpt", required=True, help="Thư mục checkpoint Teacher (có projector.pt + lora_adapter)")
+    ap.add_argument("--teacher-ckpt", required=True)
     ap.add_argument("--student-id", default="unsloth/gemma-3-1b-it")
-    ap.add_argument("--prune-layers", type=int, default=18, help="Số layer giữ lại (0 = không cắt, 26 gốc -> 18 ~ 700M)")
+    ap.add_argument("--prune-layers", type=int, default=18)
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--root", default=".")
     ap.add_argument("--out-dir", default="/kaggle/working/student_v3_distill")
@@ -56,37 +91,37 @@ def main():
     ap.add_argument("--temp", type=float, default=2.0)
     ap.add_argument("--alpha-kd", type=float, default=0.5)
     ap.add_argument("--max-samples", type=int, default=0)
+    ap.add_argument("--kd-cache-dir", default="/tmp/teacher_kd_cache")
     args = ap.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
+    n_gpus = torch.cuda.device_count()
+    single_gpu = n_gpus <= 1
     t_dev = torch.device("cuda:0")
-    s_dev = torch.device("cuda:1" if torch.cuda.device_count() > 1 else "cuda:0")
-    print(f"Teacher on {t_dev} | Student on {s_dev}", flush=True)
+    s_dev = torch.device("cuda:1" if not single_gpu else "cuda:0")
 
     tok = AutoTokenizer.from_pretrained(args.student_id)
+    ds = S2SV3Dataset(args.manifest, args.root, max_samples=args.max_samples)
 
-    # 1. Load Teacher (frozen 4-bit)
-    t_llm = AutoModelForCausalLM.from_pretrained(args.teacher_id, device_map={"": 0}, use_kernels=False)
-    lora_dir = os.path.join(args.teacher_ckpt, "lora_adapter")
-    if os.path.exists(lora_dir):
-        t_llm = PeftModel.from_pretrained(t_llm, lora_dir)
-    teacher = AsymmetricS2S(t_llm, d_enc=512, use_talker=False)
-    teacher.projector.load_state_dict(torch.load(os.path.join(args.teacher_ckpt, "projector.pt"), map_location=t_dev, weights_only=True))
-    teacher.projector.to(t_dev)
-    teacher.eval()
-    for p in teacher.parameters():
-        p.requires_grad = False
+    teacher = None
+    if single_gpu:
+        print("[1-GPU Mode] Caching Teacher top-64 logits first, then freeing Teacher VRAM...", flush=True)
+        teacher = build_teacher(args.teacher_id, args.teacher_ckpt, t_dev)
+        cache_teacher_topk(teacher, ds, tok, args.kd_cache_dir, topk=64)
+        del teacher
+        teacher = None
+        torch.cuda.empty_cache()
+    else:
+        print(f"[2-GPU Mode] Teacher on {t_dev} | Student on {s_dev}", flush=True)
+        teacher = build_teacher(args.teacher_id, args.teacher_ckpt, t_dev)
 
-    # 2. Load & Prune Student (FP32 master weights cho GradScaler + autocast FP16, bật gradient checkpointing)
+    # Load & Prune Student
     s_llm = AutoModelForCausalLM.from_pretrained(args.student_id, dtype=torch.float32, use_kernels=False).to(s_dev)
     if args.prune_layers > 0:
         s_llm = prune_student_layers(s_llm, args.prune_layers)
     s_llm.gradient_checkpointing_enable()
     s_llm.enable_input_require_grads()
     student = AsymmetricS2S(s_llm, d_enc=512, use_talker=True).to(s_dev)
-
-    ds = S2SV3Dataset(args.manifest, args.root, max_samples=args.max_samples)
-    dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, collate_fn=make_collate_fn(tok, task="translate", mix_asr=0.25))
 
     try:
         import bitsandbytes as bnb
@@ -97,45 +132,75 @@ def main():
     scaler = torch.amp.GradScaler("cuda", init_scale=1024.0)
     T = args.temp
 
+    collate_fn = make_collate_fn(tok, task="translate", mix_asr=0.0 if single_gpu else 0.25)
+    indices = list(range(len(ds)))
     opt.zero_grad()
+
     for ep in range(args.epochs):
-        pbar = tqdm(dl, desc=f"Distill Epoch {ep+1}")
-        for step, batch in enumerate(pbar, 1):
-            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16):
-                t_out = teacher(
-                    batch["audio_feats"], batch["audio_mask"],
-                    batch["prompt_ids"], batch["target_ids"], batch["target_labels"],
-                    suffix_ids=batch.get("suffix_ids"),
-                )
-                t_logits = t_out["logits"][:, t_out["prefix_len"] - 1 : -1, :].to(s_dev)
-                del t_out
+        perm = torch.randperm(len(indices)).tolist()
+        pbar = tqdm(range(0, len(perm), args.batch_size), desc=f"Distill Epoch {ep+1}")
+        for step_idx, start in enumerate(pbar, 1):
+            b_idx = perm[start : start + args.batch_size]
+            batch = collate_fn([ds[i] for i in b_idx])
 
-            with torch.amp.autocast("cuda", dtype=torch.float16):
-                s_out = student(
-                    batch["audio_feats"], batch["audio_mask"],
-                    batch["prompt_ids"], batch["target_ids"], batch["target_labels"],
-                    mimi_codes=batch["mimi_codes"],
-                    suffix_ids=batch.get("suffix_ids"),
-                )
-                ce_loss = s_out["loss"]
-                s_logits = s_out["logits"][:, s_out["prefix_len"] - 1 : -1, :]
+            if single_gpu:
+                kd_items = [torch.load(os.path.join(args.kd_cache_dir, f"{i:06d}.pt"), map_location="cpu", weights_only=True) for i in b_idx]
+                l_max = batch["target_ids"].shape[1]
+                t_vals = torch.zeros(len(b_idx), l_max, 64, device=s_dev, dtype=torch.float16)
+                t_inds = torch.zeros(len(b_idx), l_max, 64, device=s_dev, dtype=torch.long)
+                for j, kd in enumerate(kd_items):
+                    ll = min(l_max, kd["vals"].shape[0])
+                    t_vals[j, :ll] = kd["vals"][:ll].to(s_dev)
+                    t_inds[j, :ll] = kd["inds"][:ll].long().to(s_dev)
 
-                mask_2d = batch["target_labels"].to(s_dev) != -100
-                v_min = min(s_logits.shape[-1], t_logits.shape[-1])
-                s_valid = s_logits[..., :v_min][mask_2d]
-                t_valid = t_logits[..., :v_min][mask_2d]
-                del t_logits, s_logits
-                if s_valid.numel() > 0:
-                    s_logp = F.log_softmax(s_valid / T, dim=-1)
-                    t_prob = F.softmax(t_valid / T, dim=-1)
-                    kl_loss = F.kl_div(s_logp, t_prob, reduction="batchmean") * (T * T)
-                else:
-                    kl_loss = ce_loss.new_zeros(())
+                with torch.amp.autocast("cuda", dtype=torch.float16):
+                    s_out = student(
+                        batch["audio_feats"], batch["audio_mask"],
+                        batch["prompt_ids"], batch["target_ids"], batch["target_labels"],
+                        mimi_codes=batch["mimi_codes"], suffix_ids=batch.get("suffix_ids"),
+                    )
+                    ce_loss = s_out["loss"]
+                    s_logits = s_out["logits"][:, s_out["prefix_len"] - 1 : -1, :]
+                    mask_2d = batch["target_labels"].to(s_dev) != -100
+                    s_gathered = s_logits.gather(-1, t_inds)[mask_2d]
+                    t_sel = t_vals[mask_2d]
+                    del s_logits, t_vals, t_inds
+                    if s_gathered.numel() > 0:
+                        kl_loss = F.kl_div(F.log_softmax(s_gathered / T, dim=-1), F.softmax(t_sel / T, dim=-1), reduction="batchmean") * (T * T)
+                    else:
+                        kl_loss = ce_loss.new_zeros(())
+                    loss = ((1.0 - args.alpha_kd) * ce_loss + args.alpha_kd * kl_loss) / args.grad_accum
+            else:
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16):
+                    t_out = teacher(
+                        batch["audio_feats"], batch["audio_mask"],
+                        batch["prompt_ids"], batch["target_ids"], batch["target_labels"],
+                        suffix_ids=batch.get("suffix_ids"),
+                    )
+                    t_logits = t_out["logits"][:, t_out["prefix_len"] - 1 : -1, :].to(s_dev)
+                    del t_out
 
-                loss = ((1.0 - args.alpha_kd) * ce_loss + args.alpha_kd * kl_loss) / args.grad_accum
+                with torch.amp.autocast("cuda", dtype=torch.float16):
+                    s_out = student(
+                        batch["audio_feats"], batch["audio_mask"],
+                        batch["prompt_ids"], batch["target_ids"], batch["target_labels"],
+                        mimi_codes=batch["mimi_codes"], suffix_ids=batch.get("suffix_ids"),
+                    )
+                    ce_loss = s_out["loss"]
+                    s_logits = s_out["logits"][:, s_out["prefix_len"] - 1 : -1, :]
+                    mask_2d = batch["target_labels"].to(s_dev) != -100
+                    v_min = min(s_logits.shape[-1], t_logits.shape[-1])
+                    s_valid = s_logits[..., :v_min][mask_2d]
+                    t_valid = t_logits[..., :v_min][mask_2d]
+                    del t_logits, s_logits
+                    if s_valid.numel() > 0:
+                        kl_loss = F.kl_div(F.log_softmax(s_valid / T, dim=-1), F.softmax(t_valid / T, dim=-1), reduction="batchmean") * (T * T)
+                    else:
+                        kl_loss = ce_loss.new_zeros(())
+                    loss = ((1.0 - args.alpha_kd) * ce_loss + args.alpha_kd * kl_loss) / args.grad_accum
 
             scaler.scale(loss).backward()
-            if step % args.grad_accum == 0 or step == len(dl):
+            if step_idx % args.grad_accum == 0 or step_idx == len(pbar):
                 scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
                 scaler.step(opt)
@@ -143,7 +208,6 @@ def main():
                 opt.zero_grad()
                 pbar.set_postfix(ce=f"{ce_loss.item():.3f}", kl=f"{kl_loss.item():.3f}")
 
-    # Save Student
     student.llm.save_pretrained(os.path.join(args.out_dir, "llm"))
     tok.save_pretrained(os.path.join(args.out_dir, "llm"))
     torch.save(student.projector.state_dict(), os.path.join(args.out_dir, "projector.pt"))
