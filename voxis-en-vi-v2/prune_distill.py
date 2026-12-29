@@ -53,23 +53,34 @@ def build_teacher(teacher_id: str, teacher_ckpt: str, dev: torch.device):
 
 
 @torch.no_grad()
-def cache_teacher_topk(teacher, ds, tok, cache_dir: str, topk: int = 64):
+def cache_teacher_topk(teacher, ds, tok, cache_dir: str, topk: int = 64, batch_size: int = 16):
     os.makedirs(cache_dir, exist_ok=True)
+    todo = [i for i in range(len(ds)) if not os.path.exists(os.path.join(cache_dir, f"{i:06d}.pt"))]
+    if not todo:
+        return
     collate_fn = make_collate_fn(tok, task="translate", mix_asr=0.0)
-    for idx in tqdm(range(len(ds)), desc="Caching Teacher top-64 logits"):
-        out_path = os.path.join(cache_dir, f"{idx:06d}.pt")
-        if os.path.exists(out_path):
-            continue
-        batch = collate_fn([ds[idx]])
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16):
+    amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    pbar = tqdm(range(0, len(todo), batch_size), desc=f"Caching Teacher top-{topk} (bs={batch_size})")
+    for start in pbar:
+        b_idx = todo[start : start + batch_size]
+        batch = collate_fn([ds[i] for i in b_idx])
+        with torch.amp.autocast("cuda", dtype=amp_dtype):
             t_out = teacher(
                 batch["audio_feats"], batch["audio_mask"],
                 batch["prompt_ids"], batch["target_ids"], batch["target_labels"],
                 suffix_ids=batch.get("suffix_ids"),
             )
-            logits = t_out["logits"][0, t_out["prefix_len"] - 1 : -1, :]
+            logits = t_out["logits"][:, t_out["prefix_len"] - 1 : -1, :]
             vals, inds = logits.topk(topk, dim=-1)
-        torch.save({"vals": vals.half().cpu(), "inds": inds.to(torch.int32).cpu()}, out_path)
+        vals_cpu = vals.half().cpu()
+        inds_cpu = inds.to(torch.int32).cpu()
+        valid_lens = (batch["target_labels"] != -100).sum(dim=1).tolist()
+        for j, idx in enumerate(b_idx):
+            vl = valid_lens[j]
+            torch.save(
+                {"vals": vals_cpu[j, :vl].clone(), "inds": inds_cpu[j, :vl].clone()},
+                os.path.join(cache_dir, f"{idx:06d}.pt"),
+            )
 
 
 def save_student(student, tok, out_dir: str, tag: str = ""):
