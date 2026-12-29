@@ -34,6 +34,8 @@ def prune_student_layers(llm, keep_layers: int):
     else:
         llm.language_model.model.layers = pruned
     llm.config.num_hidden_layers = keep_layers
+    if hasattr(llm.config, "layer_types") and llm.config.layer_types is not None:
+        llm.config.layer_types = [llm.config.layer_types[i] for i in indices]
     print(f"[Pruned Student] {total} layers -> {keep_layers} layers (indices={indices})", flush=True)
     return llm
 
