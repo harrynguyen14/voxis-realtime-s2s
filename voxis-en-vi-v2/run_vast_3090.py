@@ -16,9 +16,9 @@ def run(cmd: str):
 
 
 def ensure_deps():
-    pkgs = ["transformers>=4.51.0", "accelerate>=1.0.0", "peft>=0.14.0", "bitsandbytes>=0.45.0", "sacrebleu", "onnx", "onnxruntime", "onnxscript"]
-    run(f"{sys.executable} -m pip install -q -U " + " ".join(pkgs))
-    run(f'{sys.executable} -m pip install -q --no-deps "moshi<0.3" einops')
+    pkgs = ['"transformers>=4.51.0"', '"accelerate>=1.0.0"', '"peft>=0.14.0"', '"bitsandbytes>=0.45.0"', "sacrebleu", "onnx", "onnxruntime", "onnxscript"]
+    run(f"{sys.executable} -m pip install -U " + " ".join(pkgs))
+    run(f'{sys.executable} -m pip install --no-deps "moshi<0.3" einops')
 
 
 def main():
