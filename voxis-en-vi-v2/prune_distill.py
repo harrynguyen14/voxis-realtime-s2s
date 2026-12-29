@@ -112,6 +112,7 @@ def main():
     ap.add_argument("--alpha-kd", type=float, default=0.5)
     ap.add_argument("--max-samples", type=int, default=0)
     ap.add_argument("--kd-cache-dir", default="/tmp/teacher_kd_cache")
+    ap.add_argument("--init-student", default="", help="Resume từ thư mục Student đã có lora_adapter/ + projector.pt")
     args = ap.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -144,13 +145,26 @@ def main():
         s_llm = prune_student_layers(s_llm, args.prune_layers)
     s_llm.gradient_checkpointing_enable()
     s_llm.enable_input_require_grads()
-    lora_cfg = LoraConfig(
-        r=32, lora_alpha=64, lora_dropout=0.05, bias="none",
-        task_type="CAUSAL_LM",
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-    )
-    s_llm = get_peft_model(s_llm, lora_cfg)
+    init_lora = os.path.join(args.init_student, "lora_adapter") if args.init_student else ""
+    if init_lora and os.path.exists(init_lora):
+        s_llm = PeftModel.from_pretrained(s_llm, init_lora, is_trainable=True)
+        print(f"[Resumed LoRA] {init_lora}", flush=True)
+    else:
+        lora_cfg = LoraConfig(
+            r=32, lora_alpha=64, lora_dropout=0.05, bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        )
+        s_llm = get_peft_model(s_llm, lora_cfg)
     student = AsymmetricS2S(s_llm, d_enc=512, use_talker=True).to(s_dev)
+    if args.init_student:
+        p_ckpt = os.path.join(args.init_student, "projector.pt")
+        t_ckpt = os.path.join(args.init_student, "talker.pt")
+        if os.path.exists(p_ckpt):
+            student.projector.load_state_dict(torch.load(p_ckpt, map_location=s_dev, weights_only=True))
+            print(f"[Resumed Projector] {p_ckpt}", flush=True)
+        if student.talker is not None and os.path.exists(t_ckpt):
+            student.talker.load_state_dict(torch.load(t_ckpt, map_location=s_dev, weights_only=True))
 
     scaler = None if use_bf16 else torch.amp.GradScaler("cuda", init_scale=1024.0)
     T = args.temp
@@ -203,9 +217,16 @@ def main():
         torch.cuda.empty_cache()
         save_student(student, tok, args.out_dir, tag="after_asr_warmup")
 
-    # --- Bước 2: LoRA Distill + Multi-task (mix_asr=0.25) ---
-    trainable = [p for p in student.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
+    # --- Bước 2: LoRA Distill + Multi-task (Projector LR 2x + Cosine Decay) ---
+    proj_params = [p for p in student.projector.parameters() if p.requires_grad]
+    other_params = [p for n, p in student.named_parameters() if p.requires_grad and not n.startswith("projector.")]
+    trainable = proj_params + other_params
+    opt = torch.optim.AdamW(
+        [{"params": proj_params, "lr": args.lr * 2.0}, {"params": other_params, "lr": args.lr}],
+        weight_decay=0.01,
+    )
+    total_opt_steps = max(1, (len(indices) // args.batch_size // args.grad_accum) * args.epochs)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_opt_steps, eta_min=args.lr * 0.1)
     asr_collate = make_collate_fn(tok, task="asr", mix_asr=0.0)
     trans_collate = make_collate_fn(tok, task="translate", mix_asr=0.0)
     opt.zero_grad()
@@ -283,6 +304,7 @@ def main():
             do_step = (step_idx % args.grad_accum == 0 or step_idx == len(pbar))
             step_backward_opt(loss, opt, trainable, do_step)
             if do_step:
+                sched.step()
                 pbar.set_postfix(ce=f"{ce_loss.item():.3f}", kl=f"{kl_loss.item():.3f}")
 
         save_student(student, tok, args.out_dir, tag=f"epoch_{ep+1}")
