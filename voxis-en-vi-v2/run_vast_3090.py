@@ -96,7 +96,7 @@ def main():
             run(
                 f'{sys.executable} -u prune_distill.py --teacher-ckpt "{teacher_ckpt}" '
                 f'--init-student "{base_student}" --prune-layers 0 --manifest {full_manifest} --out-dir "{distill_dir}" '
-                f'--warmup-asr 1 --epochs 3 --batch-size 4 --grad-accum 4 --lr 5e-5 --mix-asr 0.15'
+                f'--warmup-asr 0 --epochs 3 --batch-size 4 --grad-accum 4 --lr 5e-5 --mix-asr 0.15'
             )
         else:
             print(f"Found existing boosted student at {distill_dir}, skipping training.", flush=True)
