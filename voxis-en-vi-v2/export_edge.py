@@ -23,13 +23,13 @@ def prune_vocab_and_save(llm, tok, texts: list[str], out_dir: str, max_vocab: in
         for tid in tok(t, add_special_tokens=False).input_ids:
             freq[tid] = freq.get(tid, 0) + 1
 
-    special_ids = list(dict.fromkeys(tok.all_special_ids))
-    sorted_ids = [k for k, _ in sorted(freq.items(), key=lambda kv: -kv[1]) if k not in special_ids]
-    keep_ids = (special_ids + sorted_ids)[:max_vocab]
-    keep_t = torch.tensor(keep_ids, dtype=torch.long)
-
     emb = llm.get_input_embeddings()
     lm_head = llm.get_output_embeddings()
+    vocab_limit = emb.weight.shape[0]
+    special_ids = [i for i in dict.fromkeys(tok.all_special_ids) if i < vocab_limit]
+    sorted_ids = [k for k, _ in sorted(freq.items(), key=lambda kv: -kv[1]) if k < vocab_limit and k not in special_ids]
+    keep_ids = (special_ids + sorted_ids)[:max_vocab]
+    keep_t = torch.tensor(keep_ids, dtype=torch.long)
     new_emb = nn.Embedding(len(keep_ids), emb.embedding_dim)
     new_emb.weight.data.copy_(emb.weight.data[keep_t].float())
     new_head = nn.Linear(lm_head.in_features, len(keep_ids), bias=False)
