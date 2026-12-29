@@ -19,6 +19,16 @@ def ensure_deps():
     pkgs = ['"transformers>=4.51.0"', '"accelerate>=1.0.0"', '"peft>=0.14.0"', '"bitsandbytes>=0.45.0"', "sacrebleu", "onnx", "onnxruntime", "onnxscript"]
     run(f"{sys.executable} -m pip install -U " + " ".join(pkgs))
     run(f'{sys.executable} -m pip install --no-deps "moshi<0.3" einops')
+    try:
+        import torchaudio  # noqa: F401
+    except ImportError:
+        import torch
+        ver, _, cuda_tag = torch.__version__.partition("+")
+        idx = f" --index-url https://download.pytorch.org/whl/{cuda_tag}" if cuda_tag else ""
+        try:
+            run(f'{sys.executable} -m pip install --no-deps "torchaudio=={ver}"{idx}')
+        except subprocess.CalledProcessError:
+            run(f"{sys.executable} -m pip install --no-deps torchaudio")
 
 
 def main():
