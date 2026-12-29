@@ -38,7 +38,8 @@ def main():
     ap.add_argument("--cache-repo", default="harryrobert/voxis-grounded-cache")
     ap.add_argument("--out-root", default="./out_vast")
     ap.add_argument("--skip-deps", action="store_true")
-    ap.add_argument("--boost-student", action="store_true", help="Resume từ student_distill_full: +1 ASR warmup, +3 Distill epochs (lr=5e-5, proj 2x, cosine)")
+    ap.add_argument("--boost-student", action="store_true", help="Resume từ student_distill_full: +3 Distill epochs (lr=5e-5, proj 2x, cosine)")
+    ap.add_argument("--grpo", action="store_true", help="Chạy Stage 4 GRPO trên student_distill_v2 -> Eval -> Export -> Push HF")
     args = ap.parse_args()
 
     if not args.hf_token:
@@ -86,12 +87,27 @@ def main():
     snapshot_download(repo_id=args.hf_repo, token=args.hf_token, local_dir=hf_resume, allow_patterns=[f"{latest_tag}/*"])
     teacher_ckpt = os.path.join(hf_resume, latest_tag)
 
-    # 3. Stage 3: Warmup ASR + LoRA Distill trên RTX 3090 24GB
-    if args.boost_student:
+    # 3. Stage 3 / Stage 4 trên RTX 3090 24GB
+    if args.grpo:
+        v2_dir = os.path.join(args.out_root, "student_distill_v2")
+        src_student = v2_dir if os.path.exists(os.path.join(v2_dir, "llm", "config.json")) else os.path.join(args.out_root, "student_distill_full")
+        distill_dir = os.path.join(args.out_root, "student_grpo_v2")
+        eval_jsonl = os.path.join(args.out_root, "eval_grpo_v2_200.jsonl")
+        hf_student_sub = "student_grpo_v2"
+        hf_edge_sub = "edge_bundle_grpo_v2"
+        if not os.path.exists(os.path.join(distill_dir, "llm", "config.json")):
+            run(
+                f'{sys.executable} -u grpo.py --student-dir "{src_student}" '
+                f'--manifest {full_manifest} --out-dir "{distill_dir}" --steps 400 --group-size 4 --lr 1e-5'
+            )
+        else:
+            print(f"Found existing GRPO student at {distill_dir}, skipping GRPO.", flush=True)
+    elif args.boost_student:
         base_student = os.path.join(args.out_root, "student_distill_full")
         distill_dir = os.path.join(args.out_root, "student_distill_v2")
         eval_jsonl = os.path.join(args.out_root, "eval_student_v2_200.jsonl")
         hf_student_sub = "student_distill_v2"
+        hf_edge_sub = "edge_bundle_v2"
         if not os.path.exists(os.path.join(distill_dir, "llm", "config.json")):
             run(
                 f'{sys.executable} -u prune_distill.py --teacher-ckpt "{teacher_ckpt}" '
@@ -104,6 +120,7 @@ def main():
         distill_dir = os.path.join(args.out_root, "student_distill_full")
         eval_jsonl = os.path.join(args.out_root, "eval_student_200.jsonl")
         hf_student_sub = "student_distill_full"
+        hf_edge_sub = "edge_bundle_v2"
         if not os.path.exists(os.path.join(distill_dir, "llm", "config.json")):
             run(
                 f'{sys.executable} -u prune_distill.py --teacher-ckpt "{teacher_ckpt}" '
@@ -122,11 +139,11 @@ def main():
     run(f'head -n 5 "{eval_jsonl}"')
 
     # 5. Export Edge & Push lên Hugging Face
-    edge_dir = os.path.join(args.out_root, "edge_bundle_v2")
+    edge_dir = os.path.join(args.out_root, hf_edge_sub)
     run(f'{sys.executable} -u export_edge.py --student-dir "{distill_dir}" --manifest {full_manifest} --out-dir "{edge_dir}" --max-vocab 32768')
     api.upload_folder(folder_path=distill_dir, path_in_repo=hf_student_sub, repo_id=args.hf_repo, repo_type="model")
-    api.upload_folder(folder_path=edge_dir, path_in_repo="edge_bundle_v2", repo_id=args.hf_repo, repo_type="model")
-    print(f"ALL DONE on Vast.ai! Uploaded {hf_student_sub} & edge_bundle_v2 to HF.", flush=True)
+    api.upload_folder(folder_path=edge_dir, path_in_repo=hf_edge_sub, repo_id=args.hf_repo, repo_type="model")
+    print(f"ALL DONE on Vast.ai! Uploaded {hf_student_sub} & {hf_edge_sub} to HF.", flush=True)
 
 
 if __name__ == "__main__":

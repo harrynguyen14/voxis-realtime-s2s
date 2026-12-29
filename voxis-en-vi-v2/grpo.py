@@ -36,8 +36,14 @@ def main():
 
     os.makedirs(args.out_dir, exist_ok=True)
     dev = torch.device("cuda:0")
+    use_bf16 = torch.cuda.is_bf16_supported()
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
     tok = AutoTokenizer.from_pretrained(os.path.join(args.student_dir, "llm"))
-    llm = AutoModelForCausalLM.from_pretrained(os.path.join(args.student_dir, "llm"), dtype=torch.float32, use_kernels=False).to(dev)
+    llm = AutoModelForCausalLM.from_pretrained(
+        os.path.join(args.student_dir, "llm"),
+        dtype=torch.bfloat16 if use_bf16 else torch.float32,
+        use_kernels=False,
+    ).to(dev)
     llm.gradient_checkpointing_enable()
     llm.enable_input_require_grads()
     student = AsymmetricS2S(llm, d_enc=512, use_talker=False).to(dev)
@@ -50,7 +56,7 @@ def main():
         opt = bnb.optim.AdamW8bit(student.parameters(), lr=args.lr)
     except Exception:
         opt = torch.optim.AdamW(student.parameters(), lr=args.lr)
-    scaler = torch.amp.GradScaler("cuda", init_scale=1024.0)
+    scaler = None if use_bf16 else torch.amp.GradScaler("cuda", init_scale=1024.0)
 
     step = 0
     pbar = tqdm(total=args.steps, desc="GRPO v3")
@@ -59,7 +65,7 @@ def main():
             if step >= args.steps:
                 break
             student.eval()
-            with torch.no_grad():
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype):
                 inputs_embeds, attn_mask, _, _ = student.build_inputs(
                     batch["audio_feats"], batch["audio_mask"], batch["prompt_ids"],
                     suffix_ids=batch.get("suffix_ids"),
@@ -88,7 +94,7 @@ def main():
             adv = (r_t - r_t.mean()) / (r_t.std() + 1e-4)
 
             student.train()
-            with torch.amp.autocast("cuda", dtype=torch.float16):
+            with torch.amp.autocast("cuda", dtype=amp_dtype):
                 tgt_labels = gen_ids.clone()
                 tgt_labels[tgt_labels == tok.pad_token_id] = -100
                 out = student(
@@ -107,11 +113,16 @@ def main():
                 pg_loss = -(adv * seq_logp).mean()
 
             opt.zero_grad()
-            scaler.scale(pg_loss).backward()
-            scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
-            scaler.step(opt)
-            scaler.update()
+            if scaler is not None:
+                scaler.scale(pg_loss).backward()
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
+                scaler.step(opt)
+                scaler.update()
+            else:
+                pg_loss.backward()
+                torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
+                opt.step()
 
             step += 1
             pbar.update(1)
