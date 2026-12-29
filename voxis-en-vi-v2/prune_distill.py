@@ -72,6 +72,16 @@ def cache_teacher_topk(teacher, ds, tok, cache_dir: str, topk: int = 64):
         torch.save({"vals": vals.half().cpu(), "inds": inds.to(torch.int32).cpu()}, out_path)
 
 
+def save_student(student, tok, out_dir: str, tag: str = ""):
+    os.makedirs(out_dir, exist_ok=True)
+    if hasattr(student.llm, "peft_config"):
+        student.llm.save_pretrained(os.path.join(out_dir, "lora_adapter"))
+    torch.save(student.projector.state_dict(), os.path.join(out_dir, "projector.pt"))
+    if student.talker is not None:
+        torch.save(student.talker.state_dict(), os.path.join(out_dir, "talker.pt"))
+    print(f"[Saved Student Checkpoint{f' ({tag})' if tag else ''}] {out_dir}", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--teacher-id", default="unsloth/gemma-3-4b-it-bnb-4bit")
@@ -80,9 +90,9 @@ def main():
     ap.add_argument("--prune-layers", type=int, default=0)
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--root", default=".")
-    ap.add_argument("--out-dir", default="/content/drive/MyDrive/voxis-v2/student_distill")
-    ap.add_argument("--warmup-asr", type=int, default=2, help="Số epoch warmup Projector ASR (đóng băng LLM)")
-    ap.add_argument("--epochs", type=int, default=3)
+    ap.add_argument("--out-dir", default="./out/student_distill")
+    ap.add_argument("--warmup-asr", type=int, default=1, help="Số epoch warmup Projector ASR (đóng băng LLM)")
+    ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--lr", type=float, default=1e-4)
@@ -180,6 +190,7 @@ def main():
                 p.requires_grad = True
         del w_opt
         torch.cuda.empty_cache()
+        save_student(student, tok, args.out_dir, tag="after_asr_warmup")
 
     # --- Bước 2: LoRA Distill + Multi-task (mix_asr=0.25) ---
     trainable = [p for p in student.parameters() if p.requires_grad]
@@ -262,6 +273,8 @@ def main():
             step_backward_opt(loss, opt, trainable, do_step)
             if do_step:
                 pbar.set_postfix(ce=f"{ce_loss.item():.3f}", kl=f"{kl_loss.item():.3f}")
+
+        save_student(student, tok, args.out_dir, tag=f"epoch_{ep+1}")
 
     # Merge LoRA thành model chuẩn trước khi lưu
     merged_llm = student.llm.merge_and_unload()
