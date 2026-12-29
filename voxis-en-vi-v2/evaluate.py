@@ -29,7 +29,8 @@ def main():
     llm_dir = os.path.join(args.ckpt_dir, "llm")
     if os.path.exists(llm_dir):
         tok = AutoTokenizer.from_pretrained(llm_dir)
-        llm = AutoModelForCausalLM.from_pretrained(llm_dir, dtype=torch.float16, use_kernels=False).to(dev)
+        eval_dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
+        llm = AutoModelForCausalLM.from_pretrained(llm_dir, dtype=eval_dtype, use_kernels=False).to(dev)
     else:
         tok = AutoTokenizer.from_pretrained(args.base_llm)
         llm = AutoModelForCausalLM.from_pretrained(args.base_llm, device_map="auto", use_kernels=False)

@@ -53,18 +53,30 @@ class RandomCalibReader(CalibrationDataReader):
         return next(self.iter, None)
 
 
+class _ProjectorWrapper(nn.Module):
+    def __init__(self, proj: AudioProjector):
+        super().__init__()
+        self.proj = proj
+
+    def forward(self, audio_feats: torch.Tensor) -> torch.Tensor:
+        emb, _ = self.proj(audio_feats, None)
+        return emb
+
+
 def export_projector_qdq(proj_ckpt: str, d_llm: int, out_dir: str):
     proj = AudioProjector(d_enc=512, d_llm=d_llm).eval().float()
     proj.load_state_dict(torch.load(proj_ckpt, map_location="cpu", weights_only=True))
+    wrapper = _ProjectorWrapper(proj).eval()
     dummy_feats = torch.randn(1, 16, 512)
     fp32_path = os.path.join(out_dir, "projector_fp32.onnx")
     qdq_path = os.path.join(out_dir, "projector_qdq_int8.onnx")
 
     torch.onnx.export(
-        proj, (dummy_feats, None), fp32_path,
+        wrapper, (dummy_feats,), fp32_path,
         input_names=["audio_feats"], output_names=["audio_embeds"],
         dynamic_axes={"audio_feats": {1: "T_12_5"}, "audio_embeds": {1: "T_6_25"}},
         opset_version=17,
+        dynamo=False,
     )
     calib = [{"audio_feats": torch.randn(1, 16, 512).numpy()} for _ in range(16)]
     quantize_static(
