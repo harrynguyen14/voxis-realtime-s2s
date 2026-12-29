@@ -53,9 +53,24 @@ class RandomCalibReader(CalibrationDataReader):
         return next(self.iter, None)
 
 
+class _ExportRMSNorm(nn.Module):
+    def __init__(self, mod: nn.RMSNorm):
+        super().__init__()
+        self.weight = mod.weight
+        self.eps = mod.eps if mod.eps is not None else 1e-6
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+        return out * self.weight if self.weight is not None else out
+
+
 class _ProjectorWrapper(nn.Module):
     def __init__(self, proj: AudioProjector):
         super().__init__()
+        for name in ("norm", "out_norm"):
+            mod = getattr(proj, name, None)
+            if isinstance(mod, nn.RMSNorm):
+                setattr(proj, name, _ExportRMSNorm(mod))
         self.proj = proj
 
     def forward(self, audio_feats: torch.Tensor) -> torch.Tensor:

@@ -87,18 +87,22 @@ def main():
 
     # 3. Stage 3: Warmup ASR (1 epoch) + LoRA Distill (2 epochs) trên RTX 3090 24GB
     distill_dir = os.path.join(args.out_root, "student_distill_full")
-    run(
-        f'{sys.executable} -u prune_distill.py --teacher-ckpt "{teacher_ckpt}" '
-        f'--prune-layers 0 --manifest {full_manifest} --out-dir "{distill_dir}" '
-        f'--warmup-asr 1 --epochs 2 --batch-size 4 --grad-accum 4 --lr 3e-5 --mix-asr 0.25'
-    )
+    if not os.path.exists(os.path.join(distill_dir, "llm", "config.json")):
+        run(
+            f'{sys.executable} -u prune_distill.py --teacher-ckpt "{teacher_ckpt}" '
+            f'--prune-layers 0 --manifest {full_manifest} --out-dir "{distill_dir}" '
+            f'--warmup-asr 1 --epochs 2 --batch-size 4 --grad-accum 4 --lr 3e-5 --mix-asr 0.25'
+        )
+    else:
+        print(f"Found existing distilled student at {distill_dir}, skipping training.", flush=True)
 
     # 4. Eval Student trên 200 câu FLEURS test
     eval_jsonl = os.path.join(args.out_root, "eval_student_200.jsonl")
-    run(
-        f'{sys.executable} -u evaluate.py --ckpt-dir "{distill_dir}" '
-        f'--manifest "{os.path.join(fleurs_dir, "en_vi_test.jsonl")}" --n 200 --out-jsonl "{eval_jsonl}"'
-    )
+    if not os.path.exists(eval_jsonl):
+        run(
+            f'{sys.executable} -u evaluate.py --ckpt-dir "{distill_dir}" '
+            f'--manifest "{os.path.join(fleurs_dir, "en_vi_test.jsonl")}" --n 200 --out-jsonl "{eval_jsonl}"'
+        )
     run(f'head -n 5 "{eval_jsonl}"')
 
     # 5. Export Edge & Push lên Hugging Face
