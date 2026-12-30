@@ -84,9 +84,20 @@ def main():
     manifest_path = os.path.join(args.out_dir, f"en_vi_grounded_{args.split}.jsonl")
     total = 0
 
-    with concurrent.futures.ProcessPoolExecutor(
-        max_workers=args.workers, initializer=_init_worker, initargs=(onnx_path,)
-    ) as ex, open(manifest_path, "w", encoding="utf-8") as fw:
+    import onnxruntime as ort
+    use_gpu_enc = dev.type == "cuda" and "CUDAExecutionProvider" in ort.get_available_providers()
+    gpu_enc = FastConformerEncoder(onnx_path=onnx_path, num_threads=args.workers, use_gpu=True) if use_gpu_enc else None
+    if gpu_enc is not None:
+        print(f"[Encoder] Running batched FastConformer on {gpu_enc.active_provider}", flush=True)
+    else:
+        print(f"[Encoder] Running FastConformer on CPU ({args.workers} workers)", flush=True)
+
+    ex = (
+        concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        if gpu_enc is not None
+        else concurrent.futures.ProcessPoolExecutor(max_workers=args.workers, initializer=_init_worker, initargs=(onnx_path,))
+    )
+    with ex, open(manifest_path, "w", encoding="utf-8") as fw:
         for s_idx, rel_path in enumerate(selected):
             local_shard = hf_hub_download(DATASET_REPO, rel_path, repo_type="dataset", token=token)
             shard = torch.load(local_shard, map_location="cpu", weights_only=True)
@@ -106,33 +117,61 @@ def main():
                     en_pad[j, :, :ef] = x["codes"][17:25, :ef].to(dev)
 
                 wavs_24k = mimi.decode(en_pad)  # [B, 1, N_24k]
-                wavs_16k = resampler(wavs_24k).cpu()
+                wavs_16k = resampler(wavs_24k)  # [B, 1, N_16k] on dev
 
-                encode_jobs = []
-                for j, x in enumerate(batch):
-                    feat_name = f"{total:07d}_feat.pt"
-                    mimi_name = f"{total:07d}_mimi.pt"
-                    feat_file = os.path.join(args.out_dir, feat_name)
-                    mimi_file = os.path.join(args.out_dir, mimi_name)
-                    n_16k = int(round(x["en_frames"] * 16000 / 12.5))
-                    if not os.path.exists(feat_file):
-                        encode_jobs.append((wavs_16k[j, :, :n_16k].clone(), feat_file))
-                    if not os.path.exists(mimi_file):
-                        vi_codes = x["codes"][1:9, : x["vi_frames"]].to(torch.int16)
-                        torch.save(vi_codes, mimi_file)
+                if gpu_enc is not None:
+                    n_16k_list = [int(round(x["en_frames"] * 16000 / 12.5)) for x in batch]
+                    feats_list = gpu_enc.encode_wav_batch(wavs_16k.squeeze(1), n_16k_list)
+                    save_futs = []
+                    for j, x in enumerate(batch):
+                        feat_name = f"{total:07d}_feat.pt"
+                        mimi_name = f"{total:07d}_mimi.pt"
+                        feat_file = os.path.join(args.out_dir, feat_name)
+                        mimi_file = os.path.join(args.out_dir, mimi_name)
+                        if not os.path.exists(feat_file):
+                            save_futs.append(ex.submit(torch.save, feats_list[j], feat_file))
+                        if not os.path.exists(mimi_file):
+                            vi_codes = x["codes"][1:9, : x["vi_frames"]].to(torch.int16)
+                            save_futs.append(ex.submit(torch.save, vi_codes, mimi_file))
 
-                    m_prefix = (args.manifest_prefix or args.out_dir).replace("\\", "/").rstrip("/")
-                    fw.write(json.dumps({
-                        "id": str(x["id"]),
-                        "feat_path": f"{m_prefix}/{feat_name}",
-                        "mimi_path": f"{m_prefix}/{mimi_name}",
-                        "src_text": x.get("text_en", ""),
-                        "vi_text": x["text_vi"].strip(),
-                    }, ensure_ascii=False) + "\n")
-                    total += 1
+                        m_prefix = (args.manifest_prefix or args.out_dir).replace("\\", "/").rstrip("/")
+                        fw.write(json.dumps({
+                            "id": str(x["id"]),
+                            "feat_path": f"{m_prefix}/{feat_name}",
+                            "mimi_path": f"{m_prefix}/{mimi_name}",
+                            "src_text": x.get("text_en", ""),
+                            "vi_text": x["text_vi"].strip(),
+                        }, ensure_ascii=False) + "\n")
+                        total += 1
+                    for f in save_futs:
+                        f.result()
+                else:
+                    wavs_16k_cpu = wavs_16k.cpu()
+                    encode_jobs = []
+                    for j, x in enumerate(batch):
+                        feat_name = f"{total:07d}_feat.pt"
+                        mimi_name = f"{total:07d}_mimi.pt"
+                        feat_file = os.path.join(args.out_dir, feat_name)
+                        mimi_file = os.path.join(args.out_dir, mimi_name)
+                        n_16k = int(round(x["en_frames"] * 16000 / 12.5))
+                        if not os.path.exists(feat_file):
+                            encode_jobs.append((wavs_16k_cpu[j, :, :n_16k].clone(), feat_file))
+                        if not os.path.exists(mimi_file):
+                            vi_codes = x["codes"][1:9, : x["vi_frames"]].to(torch.int16)
+                            torch.save(vi_codes, mimi_file)
 
-                if encode_jobs:
-                    list(ex.map(_encode_and_save, encode_jobs))
+                        m_prefix = (args.manifest_prefix or args.out_dir).replace("\\", "/").rstrip("/")
+                        fw.write(json.dumps({
+                            "id": str(x["id"]),
+                            "feat_path": f"{m_prefix}/{feat_name}",
+                            "mimi_path": f"{m_prefix}/{mimi_name}",
+                            "src_text": x.get("text_en", ""),
+                            "vi_text": x["text_vi"].strip(),
+                        }, ensure_ascii=False) + "\n")
+                        total += 1
+
+                    if encode_jobs:
+                        list(ex.map(_encode_and_save, encode_jobs))
 
             if args.max_samples > 0 and total >= args.max_samples:
                 break
