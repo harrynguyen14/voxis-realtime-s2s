@@ -6,11 +6,22 @@ Cách chạy:
 import argparse
 import glob
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 from huggingface_hub import HfApi
+
+
+def covered_shards_from_names(names) -> set[int]:
+    done = set()
+    for name in names:
+        m = re.search(r"grounded_cache_s(\d+)_n(\d+)\.tar$", name)
+        if m:
+            s, n = int(m.group(1)), int(m.group(2))
+            done.update(range(s, s + n))
+    return done
 
 
 def clean_raw_hf_cache(hf_cache: str):
@@ -26,7 +37,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--start", type=int, default=8, help="Shard bắt đầu (0..7 đã có trên HF)")
     ap.add_argument("--end", type=int, default=1832, help="Shard kết thúc (exclusive)")
-    ap.add_argument("--batch-shards", type=int, default=10)
+    ap.add_argument("--batch-shards", type=int, default=1, help="Số shard mỗi file .tar (mặc định 1: xong shard nào lưu ngay shard đó)")
     ap.add_argument("--work-root", default=r"D:\voxis_shards")
     ap.add_argument("--hf-repo", default="harryrobert/voxis-grounded-cache")
     ap.add_argument("--hf-token", default=os.environ.get("HF_TOKEN", ""))
@@ -54,13 +65,15 @@ def main():
     existing_hf = {f.path for f in api.list_repo_tree(args.hf_repo, repo_type="dataset")}
 
     if not args.upload_only:
+        local_names = [os.path.basename(p) for p in glob.glob(os.path.join(tar_dir, "*.tar"))]
+        done_shards = covered_shards_from_names(existing_hf | set(local_names))
         for s in range(args.start, args.end, args.batch_shards):
             n = min(args.batch_shards, args.end - s)
             tag = f"grounded_cache_s{s}_n{n}"
             tar_name = f"{tag}.tar"
             tar_path = os.path.join(tar_dir, tar_name)
 
-            if tar_name in existing_hf or os.path.exists(tar_path):
+            if all(idx in done_shards for idx in range(s, s + n)) or tar_name in existing_hf or os.path.exists(tar_path):
                 print(f"[Skip] {tar_name} đã có sẵn.", flush=True)
                 continue
 
