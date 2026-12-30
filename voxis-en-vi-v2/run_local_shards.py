@@ -95,8 +95,12 @@ def main():
             subprocess.run(cmd, check=True)
 
             print(f"[Packing] {tar_path} ...", flush=True)
-            with tarfile.open(tmp_tar, "w") as tf:
-                tf.add(batch_dir, arcname=tag)
+            tar_exe = shutil.which("tar.exe")
+            if tar_exe:
+                subprocess.run([tar_exe, "-cf", tmp_tar, "-C", args.work_root, tag], check=True)
+            else:
+                with tarfile.open(tmp_tar, "w") as tf:
+                    tf.add(batch_dir, arcname=tag)
             os.replace(tmp_tar, tar_path)
             shutil.rmtree(batch_dir, ignore_errors=True)
             clean_raw_hf_cache(hf_cache)
