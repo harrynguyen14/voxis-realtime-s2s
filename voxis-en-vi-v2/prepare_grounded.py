@@ -113,6 +113,7 @@ def main():
             ]
             if args.max_samples > 0:
                 valid = valid[: max(0, args.max_samples - total)]
+            valid.sort(key=lambda x: x["en_frames"])
 
             for i in tqdm(range(0, len(valid), args.mimi_batch), desc=f"Shard {s_idx+1}/{len(selected)}"):
                 batch = valid[i : i + args.mimi_batch]
