@@ -8,6 +8,8 @@ import argparse
 import concurrent.futures
 import json
 import os
+os.environ.setdefault("NO_TORCH_COMPILE", "1")
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 import torch
 import torchaudio
 from huggingface_hub import HfApi, hf_hub_download
