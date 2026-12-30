@@ -73,9 +73,17 @@ def main():
     mimi_path = hf_hub_download(
         DATASET_REPO, "release/twoway_grpo1400/mimi-pytorch-e351c8d8@125.safetensors", token=token
     )
-    onnx_path = hf_hub_download(repo_id=REPO_ID, filename="encoder.int8.onnx")
-
+    import onnxruntime as ort
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    use_gpu_enc = dev.type == "cuda" and "CUDAExecutionProvider" in ort.get_available_providers()
+    if use_gpu_enc:
+        onnx_path = hf_hub_download(
+            repo_id="csukuangfj/sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms",
+            filename="encoder.onnx",
+        )
+    else:
+        onnx_path = hf_hub_download(repo_id=REPO_ID, filename="encoder.int8.onnx")
+
     mimi = loaders.get_mimi(mimi_path, device=dev)
     mimi.set_num_codebooks(8)
     mimi.eval()
@@ -84,8 +92,6 @@ def main():
     manifest_path = os.path.join(args.out_dir, f"en_vi_grounded_{args.split}.jsonl")
     total = 0
 
-    import onnxruntime as ort
-    use_gpu_enc = dev.type == "cuda" and "CUDAExecutionProvider" in ort.get_available_providers()
     gpu_enc = FastConformerEncoder(onnx_path=onnx_path, num_threads=args.workers, use_gpu=True) if use_gpu_enc else None
     if gpu_enc is not None:
         print(f"[Encoder] Running batched FastConformer on {gpu_enc.active_provider}", flush=True)
