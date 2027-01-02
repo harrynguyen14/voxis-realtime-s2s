@@ -181,6 +181,8 @@ def main():
     if args.stage == 1:
         for p in llm.parameters():
             p.requires_grad = False
+        llm.gradient_checkpointing_enable()
+        llm.enable_input_require_grads()
     else:
         llm.gradient_checkpointing_enable()
         llm.enable_input_require_grads()
